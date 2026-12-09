@@ -1,0 +1,9 @@
+{
+  "name": "witcher-access-worker",
+  "private": true,
+  "type": "module",
+  "description": "Witcher Access report service. No dependencies: test with node --test, deploy with npx wrangler@4 (see ../DEPLOY.md).",
+  "scripts": {
+    "test": "node --test"
+  }
+}

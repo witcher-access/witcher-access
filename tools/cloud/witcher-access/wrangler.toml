@@ -1,0 +1,42 @@
+# Witcher Access: the report service (build 575). See ../DEPLOY.md.
+# Wrangler 4.36 or later (the [[ratelimits]] block).
+name = "witcher-access"
+# The Cloudflare account this deploys to (32 letters and digits, from the
+# dashboard). Filled in at deploy (../DEPLOY.md, step 3): while it is the
+# placeholder, wrangler refuses to deploy and make_release.py refuses to
+# build a release, so nothing can land on the wrong account by default.
+account_id = "a2ca2d297d55b9fcd125fa9b5ac48335"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+preview_urls = false
+
+# No logs of any kind: nothing a player sends is kept anywhere but R2.
+[observability]
+enabled = false
+
+[vars]
+# The newest release, for the helper's update notice. Change and deploy again
+# when a new version is on Nexus Mods.
+LATEST_VERSION = "1.0"
+# The hard limit, across every Cloudflare location. "0" stops all reports
+# (the helper then says the service is full or down; nothing is lost on the PC).
+MAX_REPORTS_PER_DAY = "200"
+# The bytes a day, the same way (100 MB: kept 90 days, that stays under R2's
+# 10 GB of free storage). "0" stops all reports too.
+MAX_BYTES_PER_DAY = "100000000"
+# Best effort, per Worker copy (see src/index.js). An IPv6 address counts
+# by its /64.
+HOURLY_LIMIT_PER_IP = "5"
+
+[[r2_buckets]]
+binding = "REPORTS"
+bucket_name = "witcher-access-reports"
+
+# Cloudflare's rate limiting binding: at most 2 reports a minute from one
+# address (hashed), per location. namespace_id must not be one the account's
+# other Worker uses.
+[[ratelimits]]
+name = "REPORT_LIMITER"
+namespace_id = "57501"
+simple = { limit = 2, period = 60 }

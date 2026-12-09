@@ -1,0 +1,7 @@
+*.exe
+*.bak*
+node_modules/
+.wrangler/
+__pycache__/
+*.pyc
+*.log
