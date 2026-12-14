@@ -211,7 +211,12 @@ func actionOf(line string) string {
 	return strings.TrimSpace(a)
 }
 
-func isPad(line string) bool { return strings.HasPrefix(keyOf(line), "IK_Pad_") }
+// a pad key: an Xbox-named one, or a PlayStation pad's own (Options, the
+// touchpad), which the game sends instead of View and Menu (build 579)
+func isPad(line string) bool {
+	k := keyOf(line)
+	return strings.HasPrefix(k, "IK_Pad_") || strings.HasPrefix(k, "IK_PS4_")
+}
 
 func contains(list []string, s string) bool {
 	for _, x := range list {

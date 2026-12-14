@@ -33,6 +33,27 @@ func TestModSwitchedOff(t *testing.T) {
 	}
 }
 
+// 589: the pictures or the expansions' add-on off, the scripts on
+func TestModPartOff(t *testing.T) {
+	for _, c := range []struct {
+		data string
+		want bool
+	}{
+		{"", false},
+		{"[modwitcheraccesspics]\r\nEnabled=false\r\n", true},
+		{"[modWitcherAccessExpansions]\r\nEnabled=0\r\n", true},
+		{"[modwitcheraccess]\r\nEnabled=true\r\n[modwitcheraccessexpansions]\r\nEnabled=false\r\n", true},
+		{"[modwitcheraccesspics]\r\nEnabled=true\r\n[modwitcheraccessexpansions]\r\nEnabled=true\r\n", false},
+		// the scripts off: the stronger line (modSwitchedOff) is said instead
+		{"[modwitcheraccess]\r\nEnabled=false\r\n[modwitcheraccesspics]\r\nEnabled=false\r\n", false},
+		{"[modother]\r\nEnabled=false\r\n", false},
+	} {
+		if got := modPartOff([]byte(c.data)); got != c.want {
+			t.Errorf("%q: %v", c.data, got)
+		}
+	}
+}
+
 // bench runs a watch second by second
 type bench struct {
 	w   modWatch

@@ -1,4 +1,5 @@
-r"""Make the release zip, "Witcher Access 1.0.zip".
+r"""Make the release zip, "Witcher-Access-1.0.zip" (the version from
+tools/release/VERSION, 598), and its signature "Witcher-Access-1.0.zip.sig".
 
 Inside: "Install Witcher Access.exe" (built from installer/), "Read me.txt"
 (tools/release/Read me.txt), the four release texts (docs/release) and the
@@ -14,12 +15,18 @@ The payload, laid out as in the game folder:
   comments, no building logs
   bin\config\r4game\user_config_matrix\pc\witcheraccess.xml
   WitcherAccessSpeech\WitcherAccessSpeech.exe (from the game),
+  WitcherAccessSpeech\Update Witcher Access.exe (598: the installer again, which
+  the helper starts for an update: in the game's folder, protected where the
+  game is in Program Files),
   nvdaControllerClient64.dll and "NVDA licence.txt" (helper/nvda, NV Access's
   own files), WitcherAccessSpeech.ini (the repo's helper ini, the release
   defaults), and WitcherAccessSpeech\ad\<cutscene>\NN.ogg (574; or .wav), the audio
   description's clips (572), and a film's timing.txt beside them (573), from
   --ad (default AD below: the clips are made
-  outside the repository and never kept in it). Never the helper's logs, speechqueue.txt or backups,
+  outside the repository and never kept in it), and WitcherAccessSpeech\cues\*.wav
+  (591): one wav per sound event of the mod, built by cues.py from audio/sounds
+  with the event's own volume, which the helper plays when a
+  cue is heard in the mod's settings (helper/cue.go). Never the helper's logs, speechqueue.txt or backups,
   and never general.ini (strangers don't get the console).
 
 The gates. Any one of them stops the build, and no zip is made:
@@ -29,7 +36,8 @@ The gates. Any one of them stops the build, and no zip is made:
      the four mod folders hold the files of ALLOWED, all of them and no
      others; every clip is a 16-bit PCM WAV, or an Ogg Vorbis mono at 24 kHz (574),
      with a name the helper accepts, and no clip is there as both
-  2. one version number: helper, installer, their Windows version, --version
+  2. one version number: tools/release/VERSION, helper/version.go,
+     installer/version.go, their Windows version, --version, Read me.txt
   3. the installed helper was built from the helper in the repository
   4. the release scripts: nothing uses what is taken out, no words name a
      console command or the mod's builders
@@ -44,6 +52,12 @@ The gates. Any one of them stops the build, and no zip is made:
      nowhere; the report service's address in online.go is filled in (on
      workers.dev or reportDomain, no placeholder) and so is wrangler.toml's
      account_id
+  9. the update key (598): helper/updsig/key.go's public key is a real
+     Ed25519 key; the finished zip is signed with the private key (outside the
+     repository, SIGNING below), over a statement of its version, name, size
+     and SHA-256, and the signature checked against the built-in key by
+     tools/release/sign before the zip counts as made
+     (--no-sign for a test zip only: the mod's updater refuses it)
 
 It reads the game folder only; it writes under the output folder (default
 C:\Mods\release, outside the repository).
@@ -52,15 +66,36 @@ C:\Mods\release, outside the repository).
 numbers, the release texts, the credits, the network) and stops: no game
 folder, no build. The placeholder address and account are only noted there.
 
---dry DIR makes everything in DIR/Witcher Access <version> except the zip. The
+--dry DIR makes everything in DIR/Witcher-Access-<version> except the zip. The
 gates on what is installed (1 and 3) then only say what they would stop on, and
 a helper that isn't the repository's is built fresh; every other gate stops.
 
+--test-update DIR (598) makes a signed zip for testing an update on this PC,
+DIR/Witcher-Access-<test version>.zip and its .sig: the version in its name
+is --test-version (default: VERSION with ".1" added, 1.0 giving 1.0.1), newer
+than VERSION, which isn't changed (the exes inside still say VERSION). The
+zip is signed with the update-test key (--test-key), never the real one,
+under the test statement: the helper and the installer take it only when the
+helper was started with -updatetest, and a normal update refuses it. The
+helper inside is always built from the working tree, and the gates on what
+is installed (1 and 3) only say what they would stop on, as for --dry. Never
+publish a test zip. RELEASING.md, "Testing an update on your own PC", says
+how to use it.
+
+--dev-payload (with --test-update only) packs mod/scripts/local and
+mod/config/wa-keys.txt unchanged (the dev scripts and the test key lines)
+instead of the release copies, so the test leaves a dev build as it was; the
+leak and contents checks only note what they find.
+
 Usage: python tools/release/make_release.py [--game DIR] [--out DIR]
            [--version 1.0] [--no-build] [--dry DIR] [--no-compile (dry only)]
-           [--ad DIR] [--expansions DIR] [--check-only]
+           [--ad DIR] [--expansions DIR] [--check-only] [--key FILE] [--no-sign]
+           [--test-update DIR [--test-version 1.0.1] [--test-key FILE] [--dev-payload]]
+
+Publishing (by hand, only on the owner's yes): tools/release/RELEASING.md.
 """
 import argparse
+import base64
 import hashlib
 import os
 import re
@@ -71,6 +106,7 @@ import urllib.parse
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cues as cuelib  # 591
 import leaks
 import make_version_syso
 import release_scripts
@@ -97,6 +133,12 @@ NVDA = [("nvdaControllerClient.dll", r"WitcherAccessSpeech\nvdaControllerClient6
 LOGS = r"WitcherAccessSpeech\logs"
 HELPER_INI = r"WitcherAccessSpeech\WitcherAccessSpeech.ini"
 INSTALLER = "Install Witcher Access.exe"
+UPDATER = r"WitcherAccessSpeech\Update Witcher Access.exe"  # 598: the installer, kept in the game's folder for updates
+# 598: the update key's private half (never in the repository), and the tool that signs
+SIGNING = r"C:\Mods\signing\witcher-access-update.key"  # not under C:\Mods\release, which gets cleaned
+SIGNING_TEST = r"C:\Mods\signing\witcher-access-update-test.key"  # --test-update's own key, never the real one
+KEY_GO = os.path.join(REPO, "helper", "updsig", "key.go")
+SIGN_TOOL = os.path.join(REPO, "tools", "release", "sign")
 TEXTS = ["manual.html", "credits.txt", "licence.txt", "known-faults.txt"]
 TOP = [INSTALLER, "Read me.txt", "payload"] + TEXTS
 # the modding tool's licence asks for this at the start of the read me, word for word
@@ -221,6 +263,9 @@ def gate_contents(stage):
     for n in TEXTS:
         if os.path.exists(os.path.join(stage, n)) and md5(os.path.join(stage, n)) != md5(os.path.join(REPO, "docs", "release", n)):
             bad.append(n + " isn't the repository's")
+    up = os.path.join(stage, "payload", UPDATER)
+    if not os.path.isfile(up) or md5(up) != md5(os.path.join(stage, INSTALLER)):
+        bad.append("payload\\%s isn't the installer at the top of the zip" % UPDATER)
     own = {}
     for n in sh("git", "ls-files", "docs", "tools", "audio/build_sounds.bat", cwd=REPO).stdout.splitlines():
         p = os.path.join(REPO, n)
@@ -258,19 +303,93 @@ def four(v):
     return ".".join(str(x) for x in (n + [0, 0, 0, 0])[:4])
 
 
+def zip_name(version):
+    """598: the zip's name, which is also the GitHub release's asset name the
+    helper looks for (helper/online.go's zipName)"""
+    return "Witcher-Access-" + version
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in (v.split(".") + ["0", "0", "0"])[:4])
+
+
+def test_version(version, wanted):
+    """598: --test-update's version: wanted, or VERSION with ".1" added
+    (a fourth number: the last one up by one); it must be newer"""
+    if not wanted:
+        n = version.split(".")
+        wanted = ".".join(n + ["1"]) if len(n) < 4 else ".".join(n[:3] + [str(int(n[3]) + 1)])
+    if not make_version_syso.VERSION_RE.match(wanted) or len(wanted.split(".")) > 4:
+        raise Stop("--test-version %s isn't two to four numbers with dots" % wanted)
+    if version_tuple(wanted) <= version_tuple(version):
+        raise Stop("--test-version %s isn't newer than %s: the updater would refuse it" % (wanted, version))
+    return wanted
+
+
 def gate_version(version):
     bad = []
-    if make_version_syso.VERSION != version:
-        bad.append("version: make_version_syso.py says %s, not %s" % (make_version_syso.VERSION, version))
+    if make_version_syso.read_version() != version:
+        bad.append("version: tools/release/VERSION says %s, not %s" % (make_version_syso.read_version(), version))
+    if not make_version_syso.VERSION_RE.match(version):
+        bad.append("version: %s isn't numbers and dots (the helper would never see it as newer)" % version)
     for d in ("helper", "installer"):
-        with open(os.path.join(REPO, d, "main.go"), encoding="utf-8") as f:
+        with open(os.path.join(REPO, d, make_version_syso.GO_NAME), encoding="utf-8") as f:
             m = re.search(r'^const version = "([^"]+)"', f.read(), re.M)
         if not m or m.group(1) != version:
-            bad.append("version: %s/main.go says %s, not %s" % (d, m.group(1) if m else "nothing", version))
+            bad.append("version: %s/%s says %s, not %s: run make_version_syso.py" % (d, make_version_syso.GO_NAME, m.group(1) if m else "nothing", version))
+        with open(os.path.join(REPO, d, "main.go"), encoding="utf-8") as f:
+            if re.search(r'^const version\b', f.read(), re.M):
+                bad.append("version: %s/main.go has its own const version: it comes from version.go only" % d)
         v = file_version(os.path.join(REPO, d, make_version_syso.NAME))
         if v != four(version):
             bad.append("version: %s/%s says %s, not %s: run make_version_syso.py" % (d, make_version_syso.NAME, v, four(version)))
+    with open(os.path.join(REPO, "tools", "release", "Read me.txt"), encoding="utf-8") as f:
+        if ("Witcher Access " + version + "\n") not in f.read():
+            bad.append("version: tools/release/Read me.txt doesn't name Witcher Access %s on a line of its own" % version)
     return bad
+
+
+def update_key(name="PublicKey"):
+    """598: the public update key in helper/updsig/key.go (or the update-test
+    key, TestPublicKey), as bytes, or None"""
+    with open(KEY_GO, encoding="utf-8") as f:
+        m = re.search(r'^const ' + name + r' = "([A-Za-z0-9+/=]+)"', f.read(), re.M)
+    if not m:
+        return None
+    try:
+        k = base64.b64decode(m.group(1), validate=True)
+    except ValueError:
+        return None
+    return k if len(k) == 32 else None
+
+
+def gate_update_key():
+    """598: the helper has a real public key (32 bytes, not all zero)"""
+    k = update_key()
+    if k is None:
+        return ["update key: helper/updsig/key.go has no 32-byte PublicKey"]
+    if k == bytes(32):
+        return ["update key: helper/updsig/key.go's PublicKey is all zeros: run the sign tool's keygen (tools/release/RELEASING.md)"]
+    t = update_key("TestPublicKey")
+    if t is None or t == bytes(32):
+        return ["update key: helper/updsig/key.go has no real 32-byte TestPublicKey: run the sign tool's keygen -test (tools/release/RELEASING.md)"]
+    if t == k:
+        return ["update key: helper/updsig/key.go's TestPublicKey is the release key: the update-test key must be a key of its own"]
+    return []
+
+
+def sign_zip(zpath, key, test=False):
+    """598: zpath.sig made with the private key, then checked against the
+    public key built into the helper and the installer (test: the update-test
+    key and statement); True when both went well"""
+    t = ["-test"] if test else []
+    r = sh(GO, "run", ".", "sign", *t, "-key", key, "-embedded", KEY_GO, zpath, cwd=SIGN_TOOL)
+    print((r.stdout + r.stderr).strip())
+    if r.returncode:
+        return False
+    r = sh(GO, "run", ".", "verify", *t, "-embedded", KEY_GO, zpath, cwd=SIGN_TOOL)
+    print((r.stdout + r.stderr).strip())
+    return r.returncode == 0
 
 
 def mod_files(game, expansions):
@@ -514,9 +633,14 @@ def compile_scripts(folder):
         raise Stop("the release scripts don't compile")
 
 
-def check_zip(zpath, stage):
-    """gates 6 and 7 on the finished zip"""
+def check_zip(zpath, stage, leaks_noted=False):
+    """gates 6 and 7 on the finished zip (leaks_noted: --dev-payload, the
+    leak finds are only printed)"""
     bad, n = leaks.zipped(zpath)
+    if leaks_noted:
+        for l in bad:
+            print("DEV PAYLOAD, would stop a release: " + l)
+        bad = []
     with zipfile.ZipFile(zpath) as z:
         inside = {i.filename.replace("/", "\\"): hashlib.md5(z.read(i)).hexdigest() for i in z.infolist()}
     want = {n: md5(os.path.join(stage, n)) for n in TOP if n != "payload"}
@@ -676,15 +800,27 @@ def check_only(a):
     hard += ["missing: docs/release/" + n for n in TEXTS if not os.path.isfile(os.path.join(REPO, "docs", "release", n))]
     hard += gate_credits()
     hard += gate_network(placeholder_stops=False)
+    hard += gate_update_key()
     if hard:
         raise Stop("\n  ".join(hard))
-    print("Check only: the version numbers, the release texts, the credits and the network gate pass.")
+    print("Check only: the version numbers, the release texts, the credits, the network gate and the update key pass.")
 
 
 def release(a):
     dry = a.dry is not None
-    name = "Witcher Access " + a.version
-    out = os.path.abspath(a.dry if dry else a.out)
+    test = a.test_update is not None
+    if test and (dry or a.no_sign):
+        raise Stop("--test-update makes a signed zip: not with --dry or --no-sign")
+    dev = a.dev_payload
+    if dev and not test:
+        raise Stop("--dev-payload is for --test-update only: a release never carries the dev scripts")
+    name = zip_name(test_version(a.version, a.test_version) if test else a.version)
+    out = os.path.abspath(a.test_update if test else a.dry if dry else a.out)
+    key = os.path.abspath(a.test_key if test else a.key)
+    if test and os.path.normcase(key) == os.path.normcase(os.path.abspath(a.key)):
+        raise Stop("--test-update is signed with the update-test key, never the real one")
+    if not dry and not a.no_sign and not os.path.isfile(key):
+        raise Stop("the update%s key's private half isn't at %s: the zip must be signed (tools/release/RELEASING.md), or --no-sign for a test zip" % ("-test" if test else "", key))
     for inside, what in ((REPO, "repository"), (os.path.abspath(a.game), "game folder")):
         if os.path.normcase(out + os.sep).startswith(os.path.normcase(inside + os.sep)):
             raise Stop("the output folder must be outside the " + what)
@@ -694,11 +830,13 @@ def release(a):
     # gates 1 to 3
     expansions = os.path.abspath(a.expansions or os.path.join(a.game, EXPANSIONS))
     clips, hard = ad_files(os.path.abspath(a.ad))
+    cues, cue_bad = cuelib.cue_files()
+    hard += cue_bad
     soft = gate_installed(a.game)
     shipped = list(clips)
     if os.path.normcase(expansions) != os.path.normcase(os.path.join(a.game, EXPANSIONS)):
         shipped += [x for x in mod_files(a.game, expansions) if x[1].startswith(EXPANSIONS + os.sep)]
-    soft += gate_shipped(a.game, shipped) + gate_ad_extra(a.game, clips)
+    soft += gate_shipped(a.game, shipped) + gate_ad_extra(a.game, clips) + cuelib.gate(a.game, cues)
     hard += gate_early(a.game) + gate_folders(a.game, expansions)
     helper_bad = gate_helper(os.path.join(a.game, HELPER), a.version)
     soft += helper_bad
@@ -712,10 +850,11 @@ def release(a):
     hard += ["missing: docs/release/" + n for n in TEXTS if not os.path.isfile(os.path.join(REPO, "docs", "release", n))]
     hard += gate_credits()
     hard += gate_network()
-    if soft and not dry:
+    hard += gate_update_key()
+    if soft and not dry and not test:
         hard = soft + hard
-    for l in soft if dry else []:
-        print("WOULD STOP: " + l)
+    for l in soft if dry or test else []:
+        print("WOULD STOP: " + l if dry else "TEST UPDATE, would stop a release: " + l)
     if hard:
         raise Stop("\n  ".join(hard))
     print("Installed against the repository: " + ("%d things to put right before the real build" % len(soft) if soft else "the same"))
@@ -728,12 +867,21 @@ def release(a):
 
     # gates 4 and 5: the scripts
     scripts = os.path.join(payload, SCRIPTS)
-    try:
-        problems = release_scripts.make(os.path.join(REPO, "mod", "scripts", "local"), scripts)
-    except release_scripts.Stop as e:
-        raise Stop("the release scripts: %s" % e)
-    if problems:
-        raise Stop("the release scripts:\n  " + "\n  ".join(problems))
+    if dev:
+        # the dev scripts as they are, so the test leaves a dev build as it was
+        src = os.path.join(REPO, "mod", "scripts", "local")
+        os.makedirs(scripts)
+        for n in sorted(os.listdir(src)):
+            if os.path.isfile(os.path.join(src, n)):
+                copy(os.path.join(src, n), os.path.join(scripts, n))
+        print("DEV PAYLOAD: %d scripts from mod/scripts/local, unchanged (never publish it)" % len(os.listdir(scripts)))
+    else:
+        try:
+            problems = release_scripts.make(os.path.join(REPO, "mod", "scripts", "local"), scripts)
+        except release_scripts.Stop as e:
+            raise Stop("the release scripts: %s" % e)
+        if problems:
+            raise Stop("the release scripts:\n  " + "\n  ".join(problems))
     if not a.no_compile:
         compile_scripts(scripts)
 
@@ -757,13 +905,19 @@ def release(a):
     for src, rel in mod_files(a.game, expansions) + clips:
         copy(src, os.path.join(payload, rel))
         files.append(rel)
+    cuelib.write(os.path.join(payload, cuelib.CUES_REL), cues)  # 591: one per sound event, with its volume
+    files += [os.path.join(cuelib.CUES_REL, n) for n, _ in cues]
+    print("Cues heard in the settings: %d sounds, %.1f MB, one per sound event" % (
+        len(cues), sum(len(p) for _, p in cues) / 1e6))
     print("Audio description: %d clips (%d Ogg, %d WAV), %d timing files from %s" % (
         sum(r.endswith((".ogg", ".wav")) for _, r in clips), sum(r.endswith(".ogg") for _, r in clips),
         sum(r.endswith(".wav") for _, r in clips), sum(r.endswith("timing.txt") for _, r in clips), os.path.abspath(a.ad)))
     for rel in (XML, HELPER):
-        if rel == HELPER and helper_bad:
+        if rel == HELPER and (helper_bad or test):
+            # dry or a test update only (a real build has stopped): the helper
+            # of the working tree, the one under test
             os.makedirs(os.path.join(payload, os.path.dirname(HELPER)), exist_ok=True)
-            build("helper", os.path.join(payload, HELPER))  # dry only: a real build has stopped
+            build("helper", os.path.join(payload, HELPER))
         elif rel == XML:
             copy(os.path.join(REPO, "mod", "config", "witcheraccess.xml"), os.path.join(payload, rel))
         else:
@@ -774,13 +928,19 @@ def release(a):
     for src, rel, _ in NVDA:
         copy(os.path.join(REPO, "helper", "nvda", src), os.path.join(payload, rel))
         files.append(rel)
+    copy(exe, os.path.join(payload, UPDATER))  # 598: the helper starts this one for an update
+    files.append(UPDATER)
     with open(os.path.join(REPO, "mod", "config", "wa-keys.txt"), encoding="utf-8") as f:
-        keys, gone = release_scripts.release_keys(f.read())
-    if not gone:
-        raise Stop("the key list: the test lines to take out weren't found")
+        keys = f.read()
+    if dev:
+        print("Key list: unchanged, with the dev key lines (--dev-payload)")
+    else:
+        keys, gone = release_scripts.release_keys(keys)
+        if not gone:
+            raise Stop("the key list: the test lines to take out weren't found")
+        print("Key list: %d test lines taken out" % gone)
     with open(os.path.join(payload, "wa-keys.txt"), "w", encoding="utf-8", newline="\r\n") as f:
         f.write(keys)
-    print("Key list: %d test lines taken out" % gone)
 
     # the manifest: md5 size path
     lines = ["; Witcher Access %s payload: md5, size in bytes, path in the game folder" % a.version]
@@ -800,6 +960,10 @@ def release(a):
     extra = gate_contents(stage)
     print("Contents check: %d things wrong" % len(extra))
     bad += extra
+    if dev:
+        for l in bad:
+            print("DEV PAYLOAD, would stop a release: " + l)
+        bad = []
     if bad:
         raise Stop("the leak check:\n  " + "\n  ".join(bad))
     if dry:
@@ -810,12 +974,26 @@ def release(a):
     zpath = os.path.join(out, name + ".zip")
     part = zpath + ".part"
     write_zip(stage, part)
-    bad = check_zip(part, stage)
+    bad = check_zip(part, stage, leaks_noted=dev)
     if bad:
         os.remove(part)
         raise Stop("the finished zip:\n  " + "\n  ".join(bad))
     os.replace(part, zpath)
     print("Zip: %s (%.1f MB)" % (zpath, os.path.getsize(zpath) / 1e6))
+    if os.path.exists(zpath + ".sig"):
+        os.remove(zpath + ".sig")  # never an old signature beside a new zip
+    if a.no_sign:
+        print("NOT SIGNED (--no-sign): a test zip only; the mod's updater would refuse it")
+        return
+    if not sign_zip(zpath, key, test):
+        if os.path.exists(zpath + ".sig"):
+            os.remove(zpath + ".sig")
+        raise Stop("the zip is made but its signature isn't right: no .sig was kept. Don't publish it")
+    print("Signed: %s.sig, checked against the helper's %skey" % (zpath, "update-test " if test else ""))
+    if test:
+        print("TEST UPDATE ONLY, never publish it: signed with the update-test key, which a normal update refuses. "
+              "Use it with the helper's -updatetest: "
+              "tools/release/RELEASING.md, \"Testing an update on your own PC\"")
 
 
 def write_zip(stage, zpath):
@@ -830,13 +1008,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--game", default=GAME)
     ap.add_argument("--out", default=r"C:\Mods\release")
-    ap.add_argument("--version", default="1.0")
+    ap.add_argument("--version", default=make_version_syso.read_version(), help="default: tools/release/VERSION")
     ap.add_argument("--no-build", action="store_true", help="use installer/Install Witcher Access.exe as it is")
     ap.add_argument("--dry", metavar="DIR", help="everything but the zip, in DIR")
     ap.add_argument("--no-compile", action="store_true", help="dry only: leave the compiler out")
     ap.add_argument("--ad", default=AD, help="the audio description's clips: a folder of <cutscene>\\NN.ogg (or NN.wav)")
     ap.add_argument("--expansions", help="the modWitcherAccessExpansions folder (default: the game folder's)")
     ap.add_argument("--check-only", action="store_true", help="only the gates that need the repository alone, then stop")
+    ap.add_argument("--key", default=SIGNING, help="the update key's private half (598)")
+    ap.add_argument("--no-sign", action="store_true", help="a test zip: no signature (the updater refuses it)")
+    ap.add_argument("--test-update", metavar="DIR", help="598: a signed zip at a newer version, in DIR, to test an update on this PC (RELEASING.md)")
+    ap.add_argument("--test-version", help="--test-update's version (default: VERSION with .1 added)")
+    ap.add_argument("--test-key", default=SIGNING_TEST, help="--test-update's key: the update-test key's private half, never the real one")
+    ap.add_argument("--dev-payload", action="store_true",
+                    help="--test-update only: mod/scripts/local and wa-keys.txt unchanged (the dev build), not the release copies")
     a = ap.parse_args()
     try:
         if a.check_only:

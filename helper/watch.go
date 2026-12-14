@@ -37,6 +37,7 @@ const (
 
 	saySwitchedOff = "The game has switched Witcher Access off, so it won't speak in the game. Close the game if it's open, with Alt and F4, then run the Witcher Access installer again. That switches it back on."
 	sayNotLoaded   = "Witcher Access did not load, so the game won't speak. Close the game with Alt and F4, and check that the game is up to date. Then run the Witcher Access installer again: it puts right what it can. The read me that came with the installer says more, under If something goes wrong."
+	sayPartOff     = "The game has switched off part of Witcher Access, so some of it won't work. Close the game if it's open, with Alt and F4, then run the Witcher Access installer again. That switches it back on."
 	sayLoadedOff   = "Witcher Access did not load, and the game has switched it off. Close the game with Alt and F4, then run the Witcher Access installer again. That switches it back on. If it happens again, look for a new version of Witcher Access, or remove other mods."
 	sayNoFlag      = "The game was started without Witcher Access, so it won't speak. Close the game with Alt and F4, then start it with the Witcher Access shortcut on your desktop."
 	sayNothing     = "Nothing has come from the game for 5 minutes. It may be showing an error box. If it's still loading, wait. If not, close the game with Alt and F4, then start it with the Witcher Access shortcut on your desktop. If that doesn't help, run the Witcher Access installer again."
@@ -54,15 +55,19 @@ func modLine(l string) bool {
 	return strings.HasPrefix(l, "[WA") || strings.HasPrefix(l, "[WitcherAccess]")
 }
 
-// modSwitchedOff: does mods.settings have Enabled=false under the mod's own
-// section (its folder name, in any case)?
-func modSwitchedOff(data []byte) bool {
+// the mod's other folders, which the game can switch off on their own (589;
+// the installer switches all three back on, modsettings.go)
+var modParts = []string{"modwitcheraccesspics", "modwitcheraccessexpansions"}
+
+// offIn: does mods.settings have Enabled=false under the section of this
+// mod folder (its name, in any case)?
+func offIn(data []byte, section string) bool {
 	data = bytes.ReplaceAll(data, []byte{0}, nil) // a UTF-16 file
 	inside := false
-	for _, l := range strings.Split(string(data), "\n") {
+	for l := range strings.SplitSeq(string(data), "\n") {
 		l = strings.TrimSpace(l)
 		if i := strings.IndexByte(l, '['); i >= 0 && strings.HasSuffix(l, "]") {
-			inside = strings.EqualFold(strings.TrimSpace(l[i+1:len(l)-1]), "modwitcheraccess")
+			inside = strings.EqualFold(strings.TrimSpace(l[i+1:len(l)-1]), section)
 			continue
 		}
 		if !inside {
@@ -71,6 +76,24 @@ func modSwitchedOff(data []byte) bool {
 		if k, v, ok := strings.Cut(l, "="); ok && strings.EqualFold(strings.TrimSpace(k), "enabled") {
 			v = strings.TrimSpace(v)
 			return strings.EqualFold(v, "false") || v == "0"
+		}
+	}
+	return false
+}
+
+// modSwitchedOff: is the mod itself (modWitcherAccess, the scripts) off?
+func modSwitchedOff(data []byte) bool { return offIn(data, "modwitcheraccess") }
+
+// modPartOff: is one of the mod's other folders (the pictures, the
+// expansions' add-on) off while the scripts are on? (572's follow-up: the
+// warning was for the scripts' folder alone)
+func modPartOff(data []byte) bool {
+	if modSwitchedOff(data) {
+		return false
+	}
+	for _, p := range modParts {
+		if offIn(data, p) {
+			return true
 		}
 	}
 	return false
@@ -165,12 +188,7 @@ func (w *modWatch) process(pid uint32, flagOf func(uint32) int, now time.Time) b
 func (w *modWatch) check(now time.Time, inFront bool, switchedOff func() bool) string {
 	step := now.Sub(w.last)
 	w.last = now
-	if step < 0 {
-		step = 0
-	}
-	if step > time.Second {
-		step = time.Second
-	}
+	step = min(max(step, 0), time.Second)
 	if w.pid == 0 || w.said || w.loaded || !inFront {
 		return ""
 	}

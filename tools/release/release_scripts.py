@@ -31,7 +31,11 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 # test files nothing else uses
 DROP_FILES = ["witcheraccess_menudiag.ws", "witcheraccess_rumbletest.ws",
               "witcheraccess_selftest.ws", "witcheraccess_inmeasure.ws",
-              "witcheraccess_isleprobe.ws"]
+              "witcheraccess_isleprobe.ws", "witcheraccess_listtest.ws",
+              # 589: HQ's climb probe (665, log only). The climb tone and the gap
+              # cue use its look and its gap check, so only its unused parts go,
+              # and its channel WAClimb is in LOG_OUT
+              "witcheraccess_climbprobe.ws"]
 # the overnight tour: every one of these, and the island's part of it, must go
 NIGHT_FILES = re.compile(r"witcheraccess_(night\w*|isleprobe)\.ws$")
 # its one line in the functions that speak: "if ( WA_NightMuted( ... ) ) { return; }"
@@ -55,8 +59,7 @@ WORDS_OUT = [("; hold Shift and 0 for a second, the route test", ""),
              ("100 metres, testing", "100 metres")]
 
 # settings rows that are only for tests: code taken out, each found exactly once
-CODE_OUT = ["""WA_SetRow( storage, rows, gi, idx, 'WA_PicTest', "Picture test", IGMActionType_Button, noWords, "" );""",
-            """else if ( optionName == 'WA_PicTest' ) { WA_PicTest(); }"""]
+CODE_OUT = []  # 591: the picture test row and its code taken out of the repository
 # what the settings XML still names (its group is hidden), but no script may
 ROWS_GONE = {"WA_PicTest"}
 WORDS_GONE = ["Picture test", "Press F12", ", testing", "route test", "Route test"]
@@ -66,7 +69,11 @@ WORDS_GONE = ["Picture test", "Press F12", ", testing", "route test", "Route tes
 # WAHover, WitcherAccess (the version line), and WAGuide, WANav, WAScan and
 # WAPlan, which say why a walk went as it did.
 LOG_OUT = ["WAMeasure", "WAScope", "WANT", "WAGrid", "WAPing", "WANavKnow", "WAHcMeasure",
-           "WANavCheck", "WANavLook", "WATour", "WATest", "WAContrast"]
+           "WANavCheck", "WANavLook", "WATour", "WATest", "WAContrast",
+           # 589: the climb probe's channel. The climb tone's and the gap cue's
+           # lines share it (WA_ClpLog), so theirs go too, but for the ones that
+           # say something went wrong
+           "WAClimb"]
 # ... but a line of theirs that says something went wrong stays
 LOG_KEEP = re.compile(r"not load|n't load|missing|failed|could ?n[o']t|gone|stalled|lost", re.I)
 

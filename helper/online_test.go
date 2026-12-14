@@ -1,21 +1,29 @@
 package main
 
-// Tests for online.go (575) against a local HTTPS test server: nothing here
+// Tests for online.go (575; 598: the update from GitHub) against a local HTTPS test server: nothing here
 // reaches the internet.
 
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"witcheraccess/speech/updsig"
 )
 
 // testServer: a local HTTPS server; onlineClient trusts it for the test
@@ -172,9 +180,6 @@ func TestSendNoRedirects(t *testing.T) {
 		if res.kind != "refused" || elsewhere.Load() != 0 {
 			t.Errorf("HTTP %d: %+v, %d requests followed", code, res, elsewhere.Load())
 		}
-		if _, err := latestVersion(base); err == nil || elsewhere.Load() != 0 {
-			t.Errorf("version, HTTP %d: followed (%v)", code, err)
-		}
 	}
 }
 
@@ -284,6 +289,516 @@ func TestNewerVersion(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------- the update check and download (598)
+
+// releaseServer: a local stand-in for GitHub: the latest release at
+// /releases/latest (from testdata/release_latest.json, for version v with
+// its zip and .sig), the files at /dl/. assetPrefix points at it.
+type relFiles struct {
+	zip, sig []byte
+	v        string
+	hits     atomic.Int32
+	zipHits  atomic.Int32
+	status   int // the release's answer: 0 = 200
+}
+
+func releaseServer(t *testing.T, f *relFiles) string {
+	t.Helper()
+	var base string
+	_, base = testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		f.hits.Add(1)
+		switch r.URL.Path {
+		case "/releases/latest":
+			if f.status != 0 {
+				w.WriteHeader(f.status)
+				return
+			}
+			w.Write(releaseJSON(t, base+"dl/", f.v, int64(len(f.zip)), int64(len(f.sig))))
+		case "/dl/" + zipName(f.v):
+			f.zipHits.Add(1)
+			w.Header().Set("Content-Length", strconv.Itoa(len(f.zip)))
+			w.Write(f.zip)
+		case "/dl/" + zipName(f.v) + ".sig":
+			w.Write(f.sig)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	old := assetPrefix
+	assetPrefix = base + "dl/"
+	t.Cleanup(func() { assetPrefix = old })
+	return base
+}
+
+// releaseJSON: the fixture, for version v, its files under prefix
+func releaseJSON(t *testing.T, prefix, v string, zipSize, sigSize int64) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "release_latest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.ReplaceAll(string(b), "https://github.com/witcher-access/witcher-access/releases/download/v1.1/", prefix)
+	s = strings.ReplaceAll(s, "1.1", v)
+	s = strings.Replace(s, `"size": 209715200`, `"size": `+strconv.FormatInt(zipSize, 10), 1)
+	s = strings.Replace(s, `"size": 89`, `"size": `+strconv.FormatInt(sigSize, 10), 1)
+	return []byte(s)
+}
+
+// testKey: a key of the test's own in place of the helper's
+func testKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := publicKey
+	publicKey = func() ed25519.PublicKey { return pub }
+	t.Cleanup(func() { publicKey = old })
+	return priv
+}
+
+// updTestKey: a key of the test's own in place of the helper's
+// update-test key
+func updTestKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := testPublicKey
+	testPublicKey = func() ed25519.PublicKey { return pub }
+	t.Cleanup(func() { testPublicKey = old })
+	return priv
+}
+
+// signTestBytes: the .sig of version v's test zip, as sign -test makes it
+func signTestBytes(priv ed25519.PrivateKey, v string, data []byte) []byte {
+	d := sha256.Sum256(data)
+	sig, err := updsig.SignFor(true, priv, v, int64(len(data)), d[:])
+	if err != nil {
+		panic(err)
+	}
+	return []byte(sig)
+}
+
+// signBytes: the .sig of version v's zip, as tools/release/sign makes it
+func signBytes(priv ed25519.PrivateKey, v string, data []byte) []byte {
+	d := sha256.Sum256(data)
+	sig, err := updsig.Sign(priv, v, int64(len(data)), d[:])
+	if err != nil {
+		panic(err)
+	}
+	return []byte(sig)
+}
+
+// installerZip: a release zip as make_release.py makes one
+func installerZip(t *testing.T, extra map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	files := map[string]string{installerExe: "MZ installer", "payload/manifest.txt": "x", "Read me.txt": "Witcher Access 9.9\r\n"}
+	for k, v := range extra {
+		files[k] = v
+	}
+	for name, body := range files {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write([]byte(body))
+	}
+	big := make([]byte, 300<<10) // enough for the percent steps
+	rand.Read(big)
+	w, _ := z.CreateHeader(&zip.FileHeader{Name: "payload/big.bin", Method: zip.Store})
+	w.Write(big)
+	z.Close()
+	return buf.Bytes()
+}
+
+func TestParseRelease(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("testdata", "release_latest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := parseRelease(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := release{version: "1.1", tag: "v1.1",
+		zipURL: "https://github.com/witcher-access/witcher-access/releases/download/v1.1/Witcher-Access-1.1.zip", zipSize: 209715200,
+		sigURL: "https://github.com/witcher-access/witcher-access/releases/download/v1.1/Witcher-Access-1.1.zip.sig", sigSize: 89}
+	if r != want {
+		t.Fatalf("got %+v", r)
+	}
+	s := string(b)
+	for name, c := range map[string]struct{ from, to string }{
+		"draft":               {`"draft": false`, `"draft": true`},
+		"pre-release":         {`"prerelease": false`, `"prerelease": true`},
+		"tag not a version":   {`"tag_name": "v1.1"`, `"tag_name": "latest"`},
+		"tag with a suffix":   {`"tag_name": "v1.1"`, `"tag_name": "v1.1-beta"`},
+		"no .sig":             {`"name": "Witcher-Access-1.1.zip.sig"`, `"name": "notes.txt"`},
+		"no zip":              {`"name": "Witcher-Access-1.1.zip",`, `"name": "other.zip",`},
+		"zip elsewhere":       {`"https://github.com/witcher-access/witcher-access/releases/download/v1.1/Witcher-Access-1.1.zip"`, `"https://evil.example/Witcher-Access-1.1.zip"`},
+		"sig on another repo": {`"https://github.com/witcher-access/witcher-access/releases/download/v1.1/Witcher-Access-1.1.zip.sig"`, `"https://github.com/someone/else/releases/download/v1.1/Witcher-Access-1.1.zip.sig"`},
+		"zip over http":       {`"https://github.com/witcher-access/witcher-access/releases/download/v1.1/Witcher-Access-1.1.zip"`, `"http://github.com/witcher-access/witcher-access/releases/download/v1.1/Witcher-Access-1.1.zip"`},
+		"zip not uploaded": {`"state": "uploaded",
+      "size": 209715200`, `"state": "starter",
+      "size": 209715200`},
+		"sig too big": {`"size": 89`, `"size": 5000`},
+		"zip no size": {`"size": 209715200`, `"size": 0`},
+	} {
+		bad := strings.Replace(s, c.from, c.to, 1)
+		if bad == s {
+			t.Fatalf("%s: the fixture didn't change", name)
+		}
+		if r, err := parseRelease([]byte(bad)); err == nil {
+			t.Errorf("%s: accepted %+v", name, r)
+		}
+	}
+	// "V" and three numbers are fine; a zip over 1 GB is kept (refused out loud later)
+	ok := strings.ReplaceAll(s, "1.1", "1.2.3")
+	ok = strings.Replace(ok, `"tag_name": "v1.2.3"`, `"tag_name": "V1.2.3"`, 1)
+	ok = strings.Replace(ok, `"size": 209715200`, `"size": 2147483648`, 1)
+	if r, err := parseRelease([]byte(ok)); err != nil || r.version != "1.2.3" || r.zipSize != 2<<30 {
+		t.Errorf("V1.2.3: %+v %v", r, err)
+	}
+	for _, junk := range []string{"", "<html>sign in</html>", "[]", `{"message":"Not Found"}`} {
+		if _, err := parseRelease([]byte(junk)); err == nil {
+			t.Errorf("accepted %q", junk)
+		}
+	}
+}
+
+func TestAllowedURL(t *testing.T) {
+	for _, c := range []struct {
+		u    string
+		want bool
+	}{
+		{"https://github.com/witcher-access/witcher-access/releases/download/v1.1/a.zip", true},
+		{"https://objects.githubusercontent.com/x", true},
+		{"https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=x", true},
+		{"https://GitHub.com/x", true},
+		{"http://github.com/x", false},
+		{"https://github.com:8443/x", false},
+		{"https://user@github.com/x", false},
+		{"https://github.com.evil.example/x", false},
+		{"https://evilgithub.com/x", false},
+		{"https://api.github.com/x", false},
+		{"https://raw.githubusercontent.com/x", false},
+		{"ftp://github.com/x", false},
+		{"//github.com/x", false},
+		{"https:github.com", false},
+		{"", false},
+	} {
+		if got := allowedURL(c.u, downloadHosts); got != c.want {
+			t.Errorf("allowedURL(%q) = %v", c.u, got)
+		}
+	}
+	if !allowedURL("https://api.github.com/repos/witcher-access/witcher-access/releases/latest", apiHosts) ||
+		allowedURL("https://github.com/x", apiHosts) {
+		t.Error("the API's hosts")
+	}
+	if !allowedURL(releasesAPI, apiHosts) {
+		t.Error("the helper's own release address isn't allowed")
+	}
+}
+
+func TestRedirectRule(t *testing.T) {
+	rule := redirectRule(downloadHosts)
+	get := func(u string) *http.Request { r, _ := http.NewRequest("GET", u, nil); return r }
+	first := get("https://github.com/witcher-access/witcher-access/releases/download/v1.1/a.zip")
+	if err := rule(get("https://release-assets.githubusercontent.com/x?sig=1"), []*http.Request{first}); err != nil {
+		t.Errorf("GitHub's own redirect refused: %v", err)
+	}
+	if err := rule(get("https://evil.example/a.zip"), []*http.Request{first}); err == nil {
+		t.Error("a redirect off GitHub followed")
+	}
+	if err := rule(get("http://objects.githubusercontent.com/x"), []*http.Request{first}); err == nil {
+		t.Error("a redirect to http followed")
+	}
+	post, _ := http.NewRequest("POST", "https://github.com/x", nil)
+	if err := rule(get("https://objects.githubusercontent.com/x"), []*http.Request{post}); err == nil {
+		t.Error("a redirect of a POST followed")
+	}
+	put, _ := http.NewRequest("PUT", "https://objects.githubusercontent.com/x", nil)
+	if err := rule(put, []*http.Request{first}); err == nil {
+		t.Error("a redirect as a PUT followed")
+	}
+	via := []*http.Request{first, first, first, first, first}
+	if err := rule(get("https://objects.githubusercontent.com/x"), via); err == nil {
+		t.Error("a sixth redirect followed")
+	}
+	// the API: never to the download hosts
+	if err := redirectRule(apiHosts)(get("https://github.com/x"), []*http.Request{get(releasesAPI)}); err == nil {
+		t.Error("the API's request followed off api.github.com")
+	}
+}
+
+// the real client: a redirect off the allowed hosts is never reached
+func TestRedirectOffGitHub(t *testing.T) {
+	var away atomic.Int32
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { away.Add(1) }))
+	defer other.Close()
+	_, base := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest", "/dl/a.zip", "/dl/a.sig":
+			http.Redirect(w, r, other.URL+"/x", 302)
+		case "/dl/hop.sig":
+			http.Redirect(w, r, "/dl/real.sig", 302) // within the allowed hosts: followed
+		case "/dl/real.sig":
+			w.Write([]byte("signature"))
+		}
+	})
+	if _, err := latestRelease(base + "releases/latest"); err == nil {
+		t.Error("the release followed off GitHub")
+	}
+	if _, err := fetchSmall(context.Background(), base+"dl/a.sig", 100); err == nil {
+		t.Error("the .sig followed off GitHub")
+	}
+	if err := download(context.Background(), base+"dl/a.zip", filepath.Join(t.TempDir(), "a.zip"), 10, nil); err == nil {
+		t.Error("the zip followed off GitHub")
+	}
+	if away.Load() != 0 {
+		t.Errorf("%d requests reached the other host", away.Load())
+	}
+	if b, err := fetchSmall(context.Background(), base+"dl/hop.sig", 100); err != nil || string(b) != "signature" {
+		t.Errorf("a redirect within GitHub: %q %v", b, err)
+	}
+	// and never anywhere but GitHub to start with
+	if _, err := latestRelease("https://evil.example/releases/latest"); err == nil {
+		t.Error("a release address off GitHub used")
+	}
+	if err := download(context.Background(), "https://evil.example/a.zip", filepath.Join(t.TempDir(), "a.zip"), 10, nil); err == nil {
+		t.Error("a zip off GitHub downloaded")
+	}
+}
+
+func TestLatestRelease(t *testing.T) {
+	f := &relFiles{v: "9.9", zip: []byte("zip"), sig: []byte("sig")}
+	base := releaseServer(t, f)
+	r, err := latestRelease(base + "releases/latest")
+	if err != nil || r.version != "9.9" || r.zipURL != base+"dl/"+zipName("9.9") || r.zipSize != 3 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	f.status = 404
+	if _, err := latestRelease(base + "releases/latest"); err == nil || !strings.Contains(err.Error(), "no release") {
+		t.Errorf("404: %v", err)
+	}
+	f.status = 403 // GitHub's limit of 60 an hour
+	if _, err := latestRelease(base + "releases/latest"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("403: %v", err)
+	}
+}
+
+// the request GitHub sees: a GET with our name, GitHub's JSON asked for, no token
+func TestLatestReleaseRequest(t *testing.T) {
+	var got http.Header
+	var method string
+	_, base := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		got, method = r.Header.Clone(), r.Method
+		w.WriteHeader(404)
+	})
+	latestRelease(base + "releases/latest")
+	if method != "GET" || got.Get("User-Agent") != userAgent || got.Get("Accept") != "application/vnd.github+json" ||
+		got.Get("Authorization") != "" || got.Get("Cookie") != "" {
+		t.Errorf("%s %v", method, got)
+	}
+}
+
+func TestDownload(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789"), 100000) // 1 MB
+	var lie atomic.Int32
+	_, base := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/f":
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Write(body)
+		case "/short": // the connection drops part way
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Write(body[:1000])
+			panic(http.ErrAbortHandler)
+		case "/chunked": // no length: more than the release said
+			lie.Add(1)
+			w.(http.Flusher).Flush()
+			w.Write(body)
+		case "/stall":
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Write(body[:1000])
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	})
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "a.zip")
+	var last int64
+	if err := download(context.Background(), base+"f", dst, int64(len(body)), func(n int64) { last = n }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dst); !bytes.Equal(b, body) || last != int64(len(body)) || exists(dst+".part") {
+		t.Fatal("the file isn't what was sent")
+	}
+	// a size other than the release said: refused, nothing kept
+	for name, c := range map[string]struct {
+		path string
+		want int64
+	}{
+		"smaller than said": {"f", int64(len(body)) + 1},
+		"bigger than said":  {"chunked", 1000},
+		"broken part way":   {"short", int64(len(body))},
+		"over 1 GB":         {"f", maxUpdateBytes + 1},
+		"no size":           {"f", 0},
+	} {
+		p := filepath.Join(dir, name+".zip")
+		if err := download(context.Background(), base+c.path, p, c.want, nil); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if exists(p) || exists(p+".part") {
+			t.Errorf("%s: a file was left", name)
+		}
+	}
+	// stopped by the player
+	ctx, cancel := context.WithCancel(context.Background())
+	p := filepath.Join(dir, "stopped.zip")
+	err := download(ctx, base+"stall", p, int64(len(body)), func(int64) { cancel() })
+	if err == nil || exists(p) || exists(p+".part") {
+		t.Errorf("stopped: %v", err)
+	}
+	// no data for stallLimit
+	old := stallLimit
+	stallLimit = 300 * time.Millisecond
+	defer func() { stallLimit = old }()
+	p = filepath.Join(dir, "stall.zip")
+	if err := download(context.Background(), base+"stall", p, int64(len(body)), nil); !errors.Is(err, errStalled) || exists(p+".part") {
+		t.Errorf("stall: %v", err)
+	}
+}
+
+// fetchUpdate: the whole of a yes, against the local stand-in for GitHub
+func TestFetchUpdate(t *testing.T) {
+	priv := testKey(t)
+	zb := installerZip(t, nil)
+	f := &relFiles{v: "9.9", zip: zb, sig: signBytes(priv, "9.9", zb)}
+	base := releaseServer(t, f)
+	rel, err := latestRelease(base + "releases/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a game folder with the installed updater (every install from 598 on)
+	game := t.TempDir()
+	upd := filepath.Join(game, "WitcherAccessSpeech", updaterExe)
+	os.MkdirAll(filepath.Dir(upd), 0o755)
+	os.WriteFile(upd, []byte("MZ updater"), 0o644)
+	dir := filepath.Join(t.TempDir(), "update", "9.9")
+	zpath := filepath.Join(dir, zipName("9.9"))
+	var said, notes []string
+	say := func(s string) { said = append(said, s) }
+	note := func(s string) { notes = append(notes, s) }
+	exe, args, words, how, err := fetchUpdate(context.Background(), rel, dir, game, say, note, func(int64) {})
+	if err != nil || exe != upd || words != "" || how != "" ||
+		strings.Join(args, "|") != strings.Join([]string{"-update", "-zip", zpath, "-game", game}, "|") {
+		t.Fatalf("%q %q %q %q %v", exe, args, words, how, err)
+	}
+	if exists(filepath.Join(dir, unpackedDir)) {
+		t.Error("unpacked, though the updater unpacks it itself")
+	}
+	all := strings.Join(said, " | ")
+	for _, w := range []string{startWords("9.9", int64(len(zb))), "Downloading, 25 percent.", "Downloading, 50 percent.", "Downloading, 75 percent.", "Downloaded. Checking it."} {
+		if !strings.Contains(all, w) {
+			t.Errorf("not said: %q (said %q)", w, all)
+		}
+	}
+	// asked again: the zip there already is checked and used again, not downloaded
+	said = nil
+	if exe, _, _, _, err := fetchUpdate(context.Background(), rel, dir, game, say, note, func(int64) {}); err != nil || exe != upd || f.zipHits.Load() != 1 {
+		t.Errorf("again: %v, %d downloads", err, f.zipHits.Load())
+	}
+	if len(said) == 0 || said[0] != checkingWords {
+		t.Errorf("used again, said %q", said)
+	}
+
+	// no updater, and the game's folder can be written in: the zip's own
+	// installer, unpacked
+	game2 := t.TempDir()
+	exe, args, words, how, err = fetchUpdate(context.Background(), rel, dir, game2, say, note, func(int64) {})
+	if err != nil || exe != filepath.Join(dir, unpackedDir, installerExe) || strings.Join(args, "|") != "-update|-game|"+game2 {
+		t.Fatalf("no updater: %q %q %q %q %v", exe, args, words, how, err)
+	}
+	if !exists(filepath.Join(dir, unpackedDir, "payload", "big.bin")) {
+		t.Error("not unpacked")
+	}
+	// no updater, and the game's folder needs permission (here: it isn't
+	// there): the player is told where the installer is
+	exe, _, words, how, err = fetchUpdate(context.Background(), rel, dir, filepath.Join(game2, "missing"), say, note, func(int64) {})
+	if exe != "" || how != "failed" || err == nil || words != byHandWords(filepath.Join(dir, unpackedDir)) {
+		t.Errorf("by hand: %q %q %q %v", exe, words, how, err)
+	}
+
+	// a zip signed by another key: refused, deleted, nothing unpacked
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	f.sig = signBytes(other, "9.9", zb)
+	dir2 := filepath.Join(t.TempDir(), "9.9")
+	exe, _, words, how, err = fetchUpdate(context.Background(), rel, dir2, game, say, note, func(int64) {})
+	if exe != "" || words != badSigWords || how != "failed" || !errors.Is(err, updsig.ErrBadSig) ||
+		exists(filepath.Join(dir2, zipName("9.9"))) || exists(filepath.Join(dir2, unpackedDir)) {
+		t.Errorf("wrong key: %q %q %q %v", exe, words, how, err)
+	}
+	// signed, but for another version: refused
+	f.sig = signBytes(priv, "9.8", zb)
+	if exe, _, words, _, _ := fetchUpdate(context.Background(), rel, filepath.Join(t.TempDir(), "9.9"), game, say, note, func(int64) {}); exe != "" || words != badSigWords {
+		t.Errorf("another version's signature: %q %q", exe, words)
+	}
+	// the bare hash signed (the first 598's way): refused
+	d := sha256.Sum256(zb)
+	f.sig = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, d[:])))
+	if exe, _, words, _, _ := fetchUpdate(context.Background(), rel, filepath.Join(t.TempDir(), "9.9"), game, say, note, func(int64) {}); exe != "" || words != badSigWords {
+		t.Errorf("bare hash: %q %q", exe, words)
+	}
+	// a zip changed after it was signed
+	f.sig = signBytes(priv, "9.9", zb)
+	bad := append([]byte(nil), zb...)
+	bad[len(bad)/2] ^= 1
+	f.zip = bad
+	dir3 := filepath.Join(t.TempDir(), "9.9")
+	if exe, _, words, _, _ := fetchUpdate(context.Background(), rel, dir3, game, say, note, func(int64) {}); exe != "" || words != badSigWords {
+		t.Errorf("changed zip: %q %q", exe, words)
+	}
+	// over 1 GB: refused before anything is downloaded
+	big := rel
+	big.zipSize = maxUpdateBytes + 1
+	n := f.hits.Load()
+	if exe, _, words, _, _ := fetchUpdate(context.Background(), big, t.TempDir(), game, say, note, func(int64) {}); exe != "" || words != tooBigWords || f.hits.Load() != n {
+		t.Errorf("too big: %q %q", exe, words)
+	}
+	// the zip's files would leave the folder: signed or not, nothing unpacked
+	evil := installerZip(t, map[string]string{"../../evil.txt": "x"})
+	f.zip, f.sig = evil, signBytes(priv, "9.9", evil)
+	rel2, _ := latestRelease(base + "releases/latest")
+	dir4 := filepath.Join(t.TempDir(), "a", "9.9")
+	exe, _, words, _, err = fetchUpdate(context.Background(), rel2, dir4, game2, say, note, func(int64) {})
+	if exe != "" || !strings.HasPrefix(words, "The download didn't finish") || exists(filepath.Join(filepath.Dir(filepath.Dir(dir4)), "evil.txt")) {
+		t.Errorf("zip-slip: %q %q %v", exe, words, err)
+	}
+	// GitHub unreachable
+	srvGone := rel
+	srvGone.sigURL = "https://github.com:1/x.sig" // not allowed: refused before any request
+	if exe, _, words, _, _ := fetchUpdate(context.Background(), srvGone, t.TempDir(), game, say, note, func(int64) {}); exe != "" || !strings.Contains(words, "GitHub couldn't be reached") {
+		t.Errorf("unreachable: %q %q", exe, words)
+	}
+	// stopped by the player
+	f.zip, f.sig = zb, signBytes(priv, "9.9", zb)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if exe, _, words, how, _ := fetchUpdate(ctx, rel, t.TempDir(), game, say, note, func(int64) {}); exe != "" || words != stoppedWords || how != "stopped" {
+		t.Errorf("stopped: %q %q %q", exe, words, how)
+	}
+	// no word said is Go's own error text
+	for _, s := range said {
+		if strings.Contains(s, "\\") || strings.Contains(strings.ToLower(s), "error") {
+			t.Errorf("said something technical: %q", s)
+		}
+	}
+}
+
 // runUpdater: start the check and wait (up to 7 s) for its answer
 func runUpdater(t *testing.T, u *updater, r *rig) {
 	t.Helper()
@@ -297,37 +812,36 @@ func runUpdater(t *testing.T, u *updater, r *rig) {
 	}
 }
 
-// saidUpdate: whether the update words were said or are waiting
-func saidUpdate(r *rig) bool {
+// saidWords: whether w was said or is waiting
+func saidWords(r *rig, w string) bool {
 	r.s.next()
 	for _, s := range r.v.said {
-		if s == updateWords {
+		if s == w {
 			return true
 		}
 	}
 	for _, q := range r.s.queue {
-		if q.text == updateWords {
+		if q.text == w {
 			return true
 		}
 	}
 	return false
 }
 
+func saidUpdate(r *rig) bool { return saidWords(r, readyWords("9.9")) }
+
 func TestUpdateNewer(t *testing.T) {
-	var hits atomic.Int32
-	_, base := testServer(t, func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		if r.Method != "GET" || r.URL.Path != "/version" {
-			w.WriteHeader(404)
-			return
-		}
-		w.Write([]byte(`{"version":"1.1"}`))
-	})
+	f := &relFiles{v: "9.9", zip: []byte("zip"), sig: []byte("sig")}
+	base := releaseServer(t, f)
+	api := base + "releases/latest"
 	r := newRig("Windows voice", 50)
-	u := &updater{dir: t.TempDir(), base: base}
+	u := &updater{dirs: []string{t.TempDir()}, api: api}
 	runUpdater(t, u, r)
-	if u.newer != "1.1" || hits.Load() != 1 {
-		t.Fatalf("newer %q, %d requests", u.newer, hits.Load())
+	if u.rel == nil || u.rel.version != "9.9" || f.hits.Load() != 1 {
+		t.Fatalf("release %+v, %d requests", u.rel, f.hits.Load())
+	}
+	if !strings.Contains(r.notes.String(), "update check: 9.9 is out") || !strings.Contains(r.notes.String(), "asked when the game closes") {
+		t.Errorf("notes %q", r.notes.String())
 	}
 	// nothing until the main menu speaks
 	u.tick(r.s, r.c.now())
@@ -358,17 +872,17 @@ func TestUpdateNewer(t *testing.T) {
 	}
 	// started once only per helper start
 	u.start(r.s.noteFile)
-	if hits.Load() != 1 {
+	if f.hits.Load() != 1 {
 		t.Error("asked twice")
 	}
 	// never over the report box: kept until it closes
 	r3 := newRig("Windows voice", 50)
-	u3 := &updater{dir: t.TempDir(), base: base}
+	u3 := &updater{dirs: []string{t.TempDir()}, api: api}
 	runUpdater(t, u3, r3)
 	u3.menuSpoke("Main menu. Continue.", r3.c.now())
 	theBox.running.Store(true)
 	held := false
-	for i := 0; i < 3; i++ { // the box open past the minute, the loop ticking
+	for i := 0; i < 3; i++ {
 		r3.c.wait(30 * time.Second)
 		u3.tick(r3.s, r3.c.now())
 		held = held || saidUpdate(r3)
@@ -377,20 +891,11 @@ func TestUpdateNewer(t *testing.T) {
 	if held {
 		t.Fatal("said while the report box was open")
 	}
-	// the box closed: its last words (700 ms later with a screen reader)
-	// come first, so the notice waits a few seconds
 	u3.hold(r3.c.now().Add(updAfterBox))
 	r3.c.wait(time.Second)
 	u3.tick(r3.s, r3.c.now())
 	if saidUpdate(r3) {
 		t.Fatal("said before the box's last words")
-	}
-	// still waiting while those words wait (main holds it each tick)
-	r3.c.wait(3 * time.Second)
-	u3.hold(r3.c.now().Add(updAfterBox))
-	u3.tick(r3.s, r3.c.now())
-	if saidUpdate(r3) {
-		t.Fatal("said while the box's last words were still waiting")
 	}
 	r3.c.wait(updAfterBox + time.Second)
 	u3.tick(r3.s, r3.c.now())
@@ -399,7 +904,7 @@ func TestUpdateNewer(t *testing.T) {
 	}
 	// more than a minute after the menu spoke: waits for the menu again
 	r2 := newRig("Windows voice", 50)
-	u2 := &updater{dir: t.TempDir(), base: base}
+	u2 := &updater{dirs: []string{t.TempDir()}, api: api}
 	runUpdater(t, u2, r2)
 	u2.menuSpoke("Main menu. Continue.", r2.c.now())
 	r2.c.wait(2 * time.Minute)
@@ -409,60 +914,114 @@ func TestUpdateNewer(t *testing.T) {
 	}
 }
 
+// the question: due 3 s after the game closes, once until it runs again,
+// never after N, never with no newer release
+func TestUpdateAskWhenClosed(t *testing.T) {
+	t0 := time.Date(2026, 12, 13, 20, 0, 0, 0, time.UTC)
+	u := &updater{}
+	u.game(true, t0)
+	u.game(false, t0.Add(time.Second))
+	if u.askDue(t0.Add(time.Hour)) {
+		t.Fatal("due with no newer release")
+	}
+	u.rel = &release{version: "9.9"}
+	if u.askDue(t0.Add(2 * time.Second)) {
+		t.Error("due before 3 s")
+	}
+	if !u.askDue(t0.Add(4 * time.Second)) {
+		t.Fatal("not due 3 s after the game closed")
+	}
+	u.asked = true
+	u.game(false, t0.Add(5*time.Second))
+	if u.askDue(t0.Add(time.Minute)) {
+		t.Error("due twice for one close")
+	}
+	// the game runs and closes again: asked again (Escape: "next time")
+	u.game(true, t0.Add(2*time.Minute))
+	if u.askDue(t0.Add(2 * time.Minute)) {
+		t.Error("due while the game runs")
+	}
+	u.game(false, t0.Add(3*time.Minute))
+	if !u.askDue(t0.Add(3*time.Minute + 4*time.Second)) {
+		t.Error("not due after the next close")
+	}
+	u.off = true // N
+	if u.askDue(t0.Add(time.Hour)) {
+		t.Error("due after N")
+	}
+	// the game never seen running: never due (the helper started on its own)
+	u2 := &updater{rel: &release{version: "9.9"}}
+	u2.game(false, t0)
+	if u2.askDue(t0.Add(time.Hour)) {
+		t.Error("due with the game never run")
+	}
+}
+
 func TestUpdateSameAndUnreachable(t *testing.T) {
-	_, base := testServer(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"version":"` + version + `"}`)) })
+	f := &relFiles{v: version, zip: []byte("zip"), sig: []byte("sig")}
+	base := releaseServer(t, f)
 	r := newRig("Windows voice", 50)
-	u := &updater{dir: t.TempDir(), base: base}
+	u := &updater{dirs: []string{t.TempDir()}, api: base + "releases/latest"}
 	runUpdater(t, u, r)
 	u.menuSpoke("Main menu.", r.c.now())
 	u.tick(r.s, r.c.now())
-	if saidUpdate(r) || !strings.Contains(r.notes.String(), "nothing to say") {
+	if u.rel != nil || len(r.v.said) != 0 || !strings.Contains(r.notes.String(), "nothing to say") {
 		t.Errorf("same version: notes %q", r.notes.String())
+	}
+	// an older release (a mistake on the page): nothing said either
+	f.v = "0.9"
+	r1 := newRig("Windows voice", 50)
+	u1 := &updater{dirs: []string{t.TempDir()}, api: base + "releases/latest"}
+	runUpdater(t, u1, r1)
+	if u1.rel != nil {
+		t.Error("an older release offered")
 	}
 
 	srv, base2 := testServer(t, func(w http.ResponseWriter, r *http.Request) {})
 	srv.Close()
 	r2 := newRig("Windows voice", 50)
-	u2 := &updater{dir: t.TempDir(), base: base2}
+	u2 := &updater{dirs: []string{t.TempDir()}, api: base2 + "releases/latest"}
 	runUpdater(t, u2, r2)
 	u2.menuSpoke("Main menu.", r2.c.now())
 	u2.tick(r2.s, r2.c.now())
-	if saidUpdate(r2) || len(r2.v.said) != 0 || !strings.Contains(r2.notes.String(), "update check: failed, nothing said") {
+	if u2.rel != nil || len(r2.v.said) != 0 || !strings.Contains(r2.notes.String(), "update check: failed, nothing said") {
 		t.Errorf("unreachable: said %v, notes %q", r2.v.said, r2.notes.String())
 	}
 
 	// a page that isn't the answer (a captive portal's login page, say)
 	_, base3 := testServer(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("<html>sign in</html>")) })
 	r3 := newRig("Windows voice", 50)
-	u3 := &updater{dir: t.TempDir(), base: base3}
+	u3 := &updater{dirs: []string{t.TempDir()}, api: base3 + "releases/latest"}
 	runUpdater(t, u3, r3)
-	u3.menuSpoke("Main menu.", r3.c.now())
-	u3.tick(r3.s, r3.c.now())
-	if saidUpdate(r3) {
-		t.Error("said for a page that isn't the answer")
+	if u3.rel != nil || !strings.Contains(r3.notes.String(), "failed, nothing said") {
+		t.Errorf("a page that isn't the answer: notes %q", r3.notes.String())
 	}
 }
 
 func TestUpdateOffSwitch(t *testing.T) {
-	var hits atomic.Int32
-	_, base := testServer(t, func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.Write([]byte(`{"version":"9.0"}`)) })
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, noUpdateFile), nil, 0o644)
-	r := newRig("Windows voice", 50)
-	u := &updater{dir: dir, base: base}
-	u.start(r.s.noteFile)
-	time.Sleep(200 * time.Millisecond)
-	u.menuSpoke("Main menu.", r.c.now())
-	u.tick(r.s, r.c.now())
-	if hits.Load() != 0 || u.ch != nil || saidUpdate(r) || !strings.Contains(r.notes.String(), "no check, no request") {
-		t.Errorf("off switch: %d requests, notes %q", hits.Load(), r.notes.String())
+	f := &relFiles{v: "9.9", zip: []byte("zip"), sig: []byte("sig")}
+	base := releaseServer(t, f)
+	for i := 0; i < 2; i++ { // the helper's own folder, or its logs' folder
+		dirs := []string{t.TempDir(), t.TempDir()}
+		os.WriteFile(filepath.Join(dirs[i], noUpdateFile), nil, 0o644)
+		r := newRig("Windows voice", 50)
+		u := &updater{dirs: dirs, api: base + "releases/latest"}
+		u.start(r.s.noteFile)
+		time.Sleep(200 * time.Millisecond)
+		u.menuSpoke("Main menu.", r.c.now())
+		u.tick(r.s, r.c.now())
+		if f.hits.Load() != 0 || u.ch != nil || u.rel != nil || saidUpdate(r) || !strings.Contains(r.notes.String(), "no check, no request") {
+			t.Errorf("off switch in folder %d: %d requests, notes %q", i, f.hits.Load(), r.notes.String())
+		}
 	}
-	// the placeholder: no request either
-	r2 := newRig("Windows voice", 50)
-	u2 := &updater{dir: t.TempDir(), base: placeholderBase}
-	u2.start(r2.s.noteFile)
-	if u2.ch != nil || !strings.Contains(r2.notes.String(), "placeholder") {
-		t.Errorf("placeholder: notes %q", r2.notes.String())
+	// N in the question writes it where the check looks first
+	dirs := []string{filepath.Join(t.TempDir(), "missing", "folder"), t.TempDir()}
+	p, err := writeOffFile(dirs)
+	if err != nil || p != filepath.Join(dirs[1], noUpdateFile) {
+		t.Fatalf("%q %v", p, err)
+	}
+	if (&updater{dirs: dirs}).offFile() != p {
+		t.Error("the check doesn't see the file N wrote")
 	}
 }
 
@@ -551,5 +1110,130 @@ func TestAskSettles(t *testing.T) {
 	p.step(padA, 0)
 	if a, _ := p.step(0, 0); !a {
 		t.Error("a fresh A after the question settled didn't count")
+	}
+}
+
+// -updatetest: the zip given stands for GitHub's answer; nothing is asked
+// for, the zip is copied in as if downloaded, and its signature is checked
+// with the built-in update-test key (and only that)
+func TestUpdateTestFlag(t *testing.T) {
+	if updateTestFlag([]string{"-startgame"}) != "" || updateTestFlag([]string{"-updatetest"}) != "" {
+		t.Error("a zip found where there is none")
+	}
+	if got := updateTestFlag([]string{"-startgame", "-UpdateTest", `C:\x\Witcher-Access-9.9.zip`}); got != `C:\x\Witcher-Access-9.9.zip` {
+		t.Errorf("flag: %q", got)
+	}
+	priv := testKey(t)
+	tpriv := updTestKey(t)
+	zb := installerZip(t, nil)
+	src := filepath.Join(t.TempDir(), zipName("9.9"))
+	os.WriteFile(src, zb, 0o644)
+	os.WriteFile(src+".sig", signTestBytes(tpriv, "9.9", zb), 0o644)
+	root := t.TempDir()
+	rel, err := testUpdate(src, root)
+	if err != nil || rel.version != "9.9" || !rel.test || rel.zipSize != int64(len(zb)) || rel.zipURL != "" || rel.sigURL != "" {
+		t.Fatalf("%+v %v", rel, err)
+	}
+	dir := filepath.Join(root, "9.9")
+	if b, _ := os.ReadFile(filepath.Join(dir, zipName("9.9"))); !bytes.Equal(b, zb) || !exists(filepath.Join(dir, zipName("9.9")+".sig")) {
+		t.Fatal("not copied into the update folder")
+	}
+	// the wrong name, or no .sig: refused
+	if _, err := testUpdate(filepath.Join(filepath.Dir(src), "update.zip"), root); err == nil {
+		t.Error("a zip of another name used")
+	}
+	nosig := filepath.Join(t.TempDir(), zipName("9.8"))
+	os.WriteFile(nosig, zb, 0o644)
+	if _, err := testUpdate(nosig, root); err == nil || exists(filepath.Join(root, "9.8", zipName("9.8"))) {
+		t.Errorf("no .sig: %v", err)
+	}
+
+	// the check: no request (the address is a closed port), the test
+	// release is the answer, even with noupdatecheck.txt there
+	srv, base := testServer(t, func(w http.ResponseWriter, r *http.Request) { t.Error("GitHub asked") })
+	srv.Close()
+	off := t.TempDir()
+	os.WriteFile(filepath.Join(off, noUpdateFile), nil, 0o644)
+	r := newRig("Windows voice", 50)
+	u := &updater{dirs: []string{off}, api: base + "releases/latest", test: &rel}
+	runUpdater(t, u, r)
+	if u.rel == nil || u.rel.version != "9.9" || !u.rel.test || !strings.Contains(r.notes.String(), "no GitHub check") {
+		t.Fatalf("release %+v, notes %q", u.rel, r.notes.String())
+	}
+	u.menuSpoke("Main menu.", r.c.now())
+	u.tick(r.s, r.c.now())
+	if !saidUpdate(r) {
+		t.Error("the notice isn't said for the test release")
+	}
+
+	// yes: the copied zip is checked and handed to the installed updater,
+	// which is told it is a test (-updatetest)
+	game := t.TempDir()
+	upd := filepath.Join(game, "WitcherAccessSpeech", updaterExe)
+	os.MkdirAll(filepath.Dir(upd), 0o755)
+	os.WriteFile(upd, []byte("MZ updater"), 0o644)
+	var said []string
+	say := func(s string) { said = append(said, s) }
+	note := func(string) {}
+	exe, args, words, _, err := fetchUpdate(context.Background(), rel, dir, game, say, note, func(int64) {})
+	zpath := filepath.Join(dir, zipName("9.9"))
+	if err != nil || exe != upd || words != "" || strings.Join(args, "|") != strings.Join([]string{"-update", "-zip", zpath, "-game", game, "-updatetest"}, "|") {
+		t.Fatalf("%q %q %q %v", exe, args, words, err)
+	}
+	if len(said) == 0 || said[0] != checkingWords {
+		t.Errorf("said %q", said)
+	}
+	// a test-signed zip isn't taken without -updatetest: neither the test
+	// statement with the release key nor the release statement checks
+	if f, _, err := openChecked(zpath, "9.9", signTestBytes(tpriv, "9.9", zb), false); err == nil {
+		f.Close()
+		t.Error("a test-signed zip checked for a normal update")
+	}
+	if f, _, err := openChecked(zpath, "9.9", signTestBytes(priv, "9.9", zb), false); err == nil {
+		f.Close()
+		t.Error("the test statement checked for a normal update, even with the release key")
+	}
+	if f, _, err := openChecked(zpath, "9.9", signBytes(tpriv, "9.9", zb), true); err == nil {
+		f.Close()
+		t.Error("the release statement checked in a test")
+	}
+	// a real-signed zip still checks for a normal update
+	if f, _, err := openChecked(zpath, "9.9", signBytes(priv, "9.9", zb), false); err != nil {
+		t.Error("a real-signed zip:", err)
+	} else {
+		f.Close()
+	}
+	// signed with the real key, or another: an update test refuses it,
+	// deletes it, never downloads, and asks no more
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	for _, k := range []ed25519.PrivateKey{priv, other} {
+		os.WriteFile(src+".sig", signBytes(k, "9.9", zb), 0o644)
+		if rel, err = testUpdate(src, root); err != nil {
+			t.Fatal(err)
+		}
+		exe, _, words, _, err = fetchUpdate(context.Background(), rel, dir, game, say, note, func(int64) {})
+		if exe != "" || !strings.HasPrefix(words, "The test update was refused") || !errors.Is(err, updsig.ErrBadSig) || exists(zpath) {
+			t.Errorf("wrong key: %q %q %v", exe, words, err)
+		}
+	}
+	// the copy gone before the yes: refused in the same words, not downloaded
+	exe, _, words, _, err = fetchUpdate(context.Background(), rel, dir, game, say, note, func(int64) {})
+	if exe != "" || !strings.HasPrefix(words, "The test update was refused") || err == nil {
+		t.Errorf("gone: %q %q %v", exe, words, err)
+	}
+	// after a refusal the question isn't offered again in this run
+	u.closedAt, u.asked = r.c.now().Add(-time.Hour), false
+	if !u.askDue(r.c.now()) {
+		t.Fatal("not due before the refusal")
+	}
+	u.boxClosed("failed")
+	if u.askDue(r.c.now()) {
+		t.Error("asked again after the test zip was refused")
+	}
+	// a normal update that failed is asked about again
+	n := &updater{rel: &release{version: "9.9"}, closedAt: r.c.now().Add(-time.Hour)}
+	n.boxClosed("failed")
+	if !n.askDue(r.c.now()) {
+		t.Error("a normal update isn't asked about again after a failure")
 	}
 }

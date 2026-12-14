@@ -3,10 +3,10 @@ This is an unofficial fan work and is not approved or endorsed by CD PROJEKT RED
 
 Witcher Access 1.0
 
-Witcher Access makes The Witcher 3 playable by ear, for blind and low-vision players. The game speaks through your screen reader (NVDA or JAWS) or, without one, the Windows voice. It starts on a small practice island, Lantern Isle, before the story begins.
+Witcher Access makes The Witcher 3 playable by ear, for blind and low-vision players. The game speaks through your screen reader (NVDA or JAWS) or, without one, the Windows voice. We have tried NVDA and the Windows voice; JAWS is supported but not yet tried by us. It starts on a small practice island, Lantern Isle, before the story begins.
 
 What you need
-1. The Witcher 3, version 5.02 (the free next-gen version, kept up to date), from Steam. The GOG and Epic versions have not been tried, and may not work.
+1. The Witcher 3, version 5.02 (the free next-gen version, kept up to date), from Steam or GOG. We have tried it with Steam. GOG is new and not yet tried by us: the installer looks for GOG copies too, and if something doesn't work, use Report a problem in the Witcher Access menu. Epic has not been tried.
 2. Start the game once before you install, wait for the opening screen, then quit with Alt and F4. The game makes its key file the first time it runs, and the installer needs it.
 3. English. The mod speaks English only. If your game is in another language, the game's own words (menus, names, subtitles) are read in that language and everything the mod adds is in English, so set the game's text to English.
 
@@ -26,11 +26,14 @@ What it changes
 4. It leaves your saves alone.
 
 How to play
-Always start the game with the "Witcher Access" shortcut on your desktop. It starts the speech first, then the game. Starting the game from Steam, GOG or Epic instead gives no speech.
+Always start the game with the Witcher Access shortcut on your desktop, not from Steam or GOG Galaxy, or there will be no speech. The shortcut starts the speech first, then the game.
 In the game, the slash key (next to right Shift) says the keys you can use.
 
 Updating
-Run the new installer and press Enter when it says Witcher Access is installed.
+Once each time the speech helper starts, Witcher Access looks for a new version. If there is one, you hear "Witcher Access 1.1 is ready. When you close the game, you'll be asked to install it." (with the new version's number). Nothing is downloaded while you play.
+When you close the game, a small window asks. Enter installs it now. Escape asks again next time. N stops these questions. F1 says the question again. On a controller, A installs and B asks next time.
+Enter downloads the new version from the mod's page on GitHub, saying how far it has got, and checks its signature: if the download isn't exactly what the mod's author published, nothing is installed. Then the installer starts and speaks. When it says the new version is installed, press Enter. If it fails, it says what to do, and you are asked again the next time you close the game. If you start the game again before the download ends, the update waits until you close it.
+You can also update by hand: download the new zip, unzip all of it, run the installer and press Enter when it says Witcher Access is installed.
 
 How to uninstall
 Run the installer again. When it says Witcher Access is installed, press U. It removes the mod, the shortcut and the mod's keys, and puts back the game keys the mod took over. Your island progress is kept in case you come back.
@@ -43,4 +46,4 @@ If something goes wrong
 5. The installer writes "Witcher Access report.txt" next to itself. It lists everything it did, with the folders' names. Your Windows name is left out. Send it with your question.
 6. If something goes wrong in the game, open the pause menu, choose Witcher Access, then Report a problem. Type what went wrong and press Enter. This saves one zip file in your Documents folder, in The Witcher 3, in Witcher Access reports. Then the mod asks whether to send it to the mod's author online. Enter sends it, Escape keeps it on your PC only. On a controller, A sends it and B keeps it. Sending is one upload of that zip: your message, this game session's log and what the mod said, with your Windows name and folders' names taken out. Nothing is sent unless you say yes. While it sends, you hear "Still sending" every few seconds and the box stays open until the answer comes. When it has gone you hear a short reference code: quote it on the mod's Nexus Mods page. Sent reports are deleted after 90 days, and your internet address is not kept with them. If you keep it on your PC, or sending fails, attach the zip to a bug report on the mod's page on Nexus Mods.
 7. If the report box will not open, send the newest log instead. The logs are in the game's folder, WitcherAccessSpeech, logs. If the game is in Program Files, they are in Documents, The Witcher 3, WitcherAccessSpeech, logs.
-8. Update check: once each time the speech helper starts, it asks the mod's server for the newest version number. If a newer version is out, you hear "An update to Witcher Access is available on Nexus Mods" once, at the main menu (never while the report box is open). It sends nothing about you or your PC; like any website, the server sees your internet address, and it doesn't keep it. To turn the check off, put an empty file called noupdatecheck.txt in the WitcherAccessSpeech folder.
+8. Update check: once each time the speech helper starts, it asks GitHub, where the mod's versions are published, for the newest version. It sends nothing about you or your PC; like any website, GitHub sees your internet address. Nothing is downloaded unless you press Enter when the game closes. The download is kept in your user folder, in AppData, Local, WitcherAccess, update, and removed after the next update. To turn the check off, press N when asked, or put an empty file called noupdatecheck.txt in the WitcherAccessSpeech folder in the game's folder; then no request is made at all. Delete the file to have the checks again; installing a new version keeps your choice.

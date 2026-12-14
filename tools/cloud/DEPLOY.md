@@ -137,9 +137,9 @@ fetches Wrangler on first use; nothing is added to the repository.
 
 ## Later
 
-- **A new release:** change `LATEST_VERSION` in `wrangler.toml`, then run
-  `npx wrangler@4 deploy`. Players' helpers say the update once, at the main
-  menu (never while the report box is open).
+- **A new release:** from build 598 the helper no longer reads `/version`: it
+  asks GitHub's releases (see `tools/release/RELEASING.md`). `/version` and
+  `LATEST_VERSION` can stay for older helpers; the Worker is for reports.
 - **Stop taking reports at once:** set `MAX_REPORTS_PER_DAY = "0"` (or
   `MAX_BYTES_PER_DAY = "0"`), then deploy. The helper then says "Could not
   send: the report service is full or down for now", and the report stays on

@@ -179,7 +179,7 @@ func TestAgonsKeys(t *testing.T) {
 	// the Lantern Isle key's lines (523 in EMPTY_CONTEXT, 527 in Exploration
 	// too), whether or not Agon's file has them yet
 	ngMissing := 0
-	for _, cl := range [][2]string{{"[EMPTY_CONTEXT]", "IK_L=(Action=WA_NgIsle)"}, {"[EMPTY_CONTEXT]", "IK_Pad_LeftThumb=(Action=WA_NgIsle)"}, {"[Exploration]", "IK_L=(Action=WA_NgIsle)"}, {"[Exploration]", "IK_Pad_LeftThumb=(Action=WA_NgIsle)"}} {
+	for _, cl := range [][2]string{{"[EMPTY_CONTEXT]", "IK_L=(Action=WA_NgIsle)"}, {"[EMPTY_CONTEXT]", "IK_Pad_LeftThumb=(Action=WA_NgIsle)"}, {"[Exploration]", "IK_L=(Action=WA_NgIsle)"}, {"[Exploration]", "IK_Pad_LeftThumb=(Action=WA_NgIsle)"}, {"[Exploration]", "IK_H=(Action=WA_CueHear)"}, {"[Exploration]", "IK_Pad_Y_TRIANGLE=(Action=WA_CueHear)"}} {
 		has := false
 		for _, l := range want[cl[0]] {
 			if l == cl[1] {
@@ -253,5 +253,8 @@ func TestBits(t *testing.T) {
 	}
 	if actionOf("IK_F=(Action=DrinkPotion2Hold,State=Duration,IdleTime=0.3)") != "DrinkPotion2Hold" {
 		t.Error("actionOf")
+	}
+	if !isPad("IK_PS4_OPTIONS=(Action=WA_GwView)") || !isPad("IK_Pad_Back_Select=(Action=WA_GwView)") || isPad("IK_Slash=(Action=WA_Help)") {
+		t.Error("isPad")
 	}
 }

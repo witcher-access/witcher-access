@@ -164,6 +164,44 @@ func loadWav(path string) (*wavClip, error) {
 	return parseWav(b)
 }
 
+// parseADVol: "75" (per cent, from the game's Audio description volume row)
+// as a level, 0.25 to 1
+func parseADVol(s string) (float64, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "%")))
+	if err != nil || n < 1 || n > 100 {
+		return 0, false
+	}
+	if n < 25 {
+		n = 25
+	}
+	return float64(n) / 100, true
+}
+
+// setLevel: the next clips' volume (591). Noted only when it changes: the
+// game sends it before every clip
+func (e *adEngine) setLevel(arg string) {
+	l, ok := parseADVol(arg)
+	if !ok {
+		e.note(fmt.Sprintf("ad: can't read the volume line %q", arg))
+		return
+	}
+	if l != e.level {
+		e.level = l
+		e.note(fmt.Sprintf("ad: volume %d%%", pct(float32(l))))
+	}
+}
+
+// scaleClip: a copy of the clip at level (0 to 1) of its loudness
+func scaleClip(c *wavClip, level float64) *wavClip {
+	out := &wavClip{rate: c.rate, channels: c.channels, bits: c.bits, data: make([]byte, len(c.data))}
+	copy(out.data, c.data)
+	for j := 0; j+1 < len(out.data); j += 2 {
+		s := int16(binary.LittleEndian.Uint16(out.data[j:]))
+		binary.LittleEndian.PutUint16(out.data[j:], uint16(int16(math.Round(float64(s)*level))))
+	}
+	return out
+}
+
 // fadeTail: the next n frames of 16-bit sound from data, fading to silence
 func fadeTail(data []byte, block, frames int) []byte {
 	if block <= 0 || frames <= 0 {
@@ -264,13 +302,15 @@ type adEngine struct {
 	failAt     time.Time // the last note of a failing level
 	dirChecked bool      // the clips' folder looked for (at the first Play)
 
+	level float64 // 591: the clips' volume, 0.25 to 1 (the game's Audio description volume row)
+
 	film     *adFilm                      // a film being described (adfilm.go); nil none
 	filmSaid bool                         // its missing description spoken (once a run)
 	readFile func(string) ([]byte, error) // timing.txt
 }
 
 func newADEngine(snd adSound, vol adVolume, st adState, dir string, note, say func(string)) *adEngine {
-	e := &adEngine{snd: snd, vol: vol, state: st, dir: dir, load: loadClip, pid: gamePid, note: note, say: say, readFile: os.ReadFile}
+	e := &adEngine{snd: snd, vol: vol, state: st, dir: dir, load: loadClip, pid: gamePid, note: note, say: say, readFile: os.ReadFile, level: 1}
 	if l, ok := st.load(); ok {
 		e.pending = l
 		note(fmt.Sprintf("ad: an earlier run left the game lowered; its level (%d%%) goes back once the game is found", pct(l[0])))
@@ -359,6 +399,8 @@ func (e *adEngine) cmd(kind, arg string, now time.Time) {
 		e.filmStart(arg, now)
 	case "filmend":
 		e.filmEnd(arg, now)
+	case "vol":
+		e.setLevel(arg)
 	}
 	e.apply(now)
 }
@@ -394,6 +436,9 @@ func (e *adEngine) playClip(p adPlay, now time.Time) (played, down bool) {
 		e.note("ad: missing clip " + name + " (" + why + ")")
 		e.endClip(now)
 		return false, false
+	}
+	if e.level > 0 && e.level < 1 {
+		c = scaleClip(c, e.level)
 	}
 	if e.clip != "" || e.snd.playing() {
 		e.snd.cut(0) // replaced

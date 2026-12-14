@@ -78,6 +78,36 @@ func New(dllDirs []string, forceSAPI bool, rate, volume int) *Voice {
 	return v
 }
 
+// SetRate changes the Windows voice's speed (-10 to 10) at once, from the
+// next line on (591: the game's Screen reader rows). NVDA and JAWS keep
+// their own. False when there is no Windows voice.
+func (v *Voice) SetRate(rate int) bool {
+	if v.sapi == nil {
+		return false
+	}
+	_, err := oleutil.PutProperty(v.sapi, "Rate", clamp(rate, -10, 10))
+	return err == nil
+}
+
+// SetVolume changes the Windows voice's volume (0 to 100) at once (591)
+func (v *Voice) SetVolume(volume int) bool {
+	if v.sapi == nil {
+		return false
+	}
+	_, err := oleutil.PutProperty(v.sapi, "Volume", clamp(volume, 0, 100))
+	return err == nil
+}
+
+func clamp(n, lo, hi int) int {
+	if n < lo {
+		return lo
+	}
+	if n > hi {
+		return hi
+	}
+	return n
+}
+
 func (v *Voice) nvdaRunning() bool {
 	if v.nvdaTest == nil || v.nvdaSpeak == nil {
 		return false

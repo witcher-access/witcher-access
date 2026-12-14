@@ -27,6 +27,10 @@ type voice interface {
 	// finished: has the line finished? known is false when the voice can't
 	// tell (NVDA and JAWS)
 	finished() (done, known bool)
+	// setRate and setVolume: the Windows voice's speed (-10 to 10) and
+	// volume (0 to 100), at once (591); false with no Windows voice
+	setRate(rate int) bool
+	setVolume(volume int) bool
 }
 
 // realVoice: the shared voice, under the names the queue uses
@@ -46,3 +50,5 @@ func (r *realVoice) say(text string, interrupt bool) { r.v.Say(text, interrupt) 
 func (r *realVoice) stop()                           { r.v.Stop() }
 func (r *realVoice) stopOld(who string)              { r.v.StopOld(who) }
 func (r *realVoice) finished() (bool, bool)          { return r.v.Finished() }
+func (r *realVoice) setRate(n int) bool              { return r.v.SetRate(n) }
+func (r *realVoice) setVolume(n int) bool            { return r.v.SetVolume(n) }

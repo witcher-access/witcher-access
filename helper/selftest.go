@@ -20,6 +20,8 @@ type fakeVoice struct {
 	done  bool
 	said  []string
 	stops int
+	// 591: the Windows voice's speed and volume as last set
+	rate, volume int
 }
 
 func (f *fakeVoice) which() string                { return f.name }
@@ -28,6 +30,8 @@ func (f *fakeVoice) say(text string, _ bool)      { f.said = append(f.said, text
 func (f *fakeVoice) stop()                        { f.stops++; f.done = true }
 func (f *fakeVoice) stopOld(string)               {}
 func (f *fakeVoice) finished() (done, known bool) { return f.done, f.name == "Windows voice" }
+func (f *fakeVoice) setRate(n int) bool           { f.rate = n; return true }
+func (f *fakeVoice) setVolume(n int) bool         { f.volume = n; return true }
 
 type fakeClock struct{ t time.Time }
 

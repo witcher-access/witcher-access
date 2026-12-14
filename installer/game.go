@@ -107,28 +107,128 @@ func steamGames() []string {
 	return out
 }
 
-// GOG: untested (no GOG copy on Agon's PC); searched by name
-func gogGames() []string {
+// GOG (589; untried with a real GOG copy). GOG Galaxy and GOG's offline
+// installer both write a key per game under HKLM\SOFTWARE\WOW6432Node\
+// GOG.com\Games\<product id>, with the values "path" (the game folder),
+// "exe" and "gameName". The Witcher 3's ids: 1207664643 (the game) and
+// 1495134320 (Game of the Year edition); both now carry 5.02 ("Remastered").
+// Sources: gogdb.org product pages; game-scanner and GameFinder (both read
+// gameName and path); the 589 report has the links.
+var gogIDs = map[string]bool{"1207664643": true, "1495134320": true}
+
+type gogEntry struct{ id, name, path, exe string }
+
+// gogPick: the game folders among GOG's registry entries, by id or by name
+func gogPick(entries []gogEntry) []string {
 	var out []string
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\WOW6432Node\GOG.com\Games`, registry.ENUMERATE_SUB_KEYS)
-	if err != nil {
-		return nil
-	}
-	defer k.Close()
-	names, _ := k.ReadSubKeyNames(-1)
-	for _, n := range names {
-		sk, err := registry.OpenKey(k, n, registry.QUERY_VALUE)
-		if err != nil {
+	for _, e := range entries {
+		if !gogIDs[e.id] && !strings.Contains(strings.ToLower(e.name), "witcher 3") {
 			continue
 		}
-		name, _, _ := sk.GetStringValue("gameName")
-		path, _, _ := sk.GetStringValue("path")
-		sk.Close()
-		if strings.Contains(strings.ToLower(name), "witcher 3") && path != "" {
-			out = append(out, path)
+		dir := strings.TrimSpace(e.path)
+		if dir == "" && e.exe != "" {
+			// only the exe: bin\x64_dx12\witcher3.exe or witcher3.exe in the folder
+			if g, ok := gameFromTyped(e.exe); ok {
+				dir = g
+			}
+		}
+		if dir != "" {
+			out = append(out, dir)
 		}
 	}
 	return out
+}
+
+func gogRegistry() []gogEntry {
+	var out []gogEntry
+	for _, root := range []string{`SOFTWARE\WOW6432Node\GOG.com\Games`, `SOFTWARE\GOG.com\Games`} {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, root, registry.ENUMERATE_SUB_KEYS)
+		if err != nil {
+			continue
+		}
+		names, _ := k.ReadSubKeyNames(-1)
+		for _, n := range names {
+			sk, err := registry.OpenKey(k, n, registry.QUERY_VALUE)
+			if err != nil {
+				continue
+			}
+			e := gogEntry{id: n}
+			e.name, _, _ = sk.GetStringValue("gameName")
+			e.path, _, _ = sk.GetStringValue("path")
+			e.exe, _, _ = sk.GetStringValue("exe")
+			sk.Close()
+			out = append(out, e)
+		}
+		k.Close()
+	}
+	return out
+}
+
+// gogFolderPatterns: GOG's usual folders under one drive's root (the
+// offline installer's GOG Games, Galaxy's own library)
+func gogFolderPatterns(root string) []string {
+	return []string{
+		filepath.Join(root, "GOG Games", "The Witcher 3*"),
+		filepath.Join(root, "Program Files (x86)", "GOG Galaxy", "Games", "The Witcher 3*"),
+		filepath.Join(root, "Program Files", "GOG Galaxy", "Games", "The Witcher 3*"),
+		filepath.Join(root, "GOG Galaxy", "Games", "The Witcher 3*"),
+	}
+}
+
+// gogFolders: game folders in GOG's usual places on the given drive roots
+func gogFolders(roots []string) []string {
+	var out []string
+	for _, r := range roots {
+		for _, p := range gogFolderPatterns(r) {
+			m, _ := filepath.Glob(p)
+			out = append(out, m...)
+		}
+	}
+	return out
+}
+
+// fixedDrives: the roots of the PC's fixed drives (C:\, D:\ ...), so no
+// card reader or empty DVD drive is asked
+func fixedDrives() []string {
+	var out []string
+	mask, err := windows.GetLogicalDrives()
+	if err != nil {
+		return []string{`C:\`}
+	}
+	for i := 0; i < 26; i++ {
+		if mask&(1<<uint(i)) == 0 {
+			continue
+		}
+		root := string(rune('A'+i)) + `:\`
+		if windows.GetDriveType(windows.StringToUTF16Ptr(root)) == windows.DRIVE_FIXED {
+			out = append(out, root)
+		}
+	}
+	return out
+}
+
+func gogGames() []string {
+	return append(gogPick(gogRegistry()), gogFolders(fixedDrives())...)
+}
+
+// storeOf: the store a game folder came from, by the files the store leaves
+// in it: GOG's goggame-<id>.info (Galaxy and the offline installer) or the
+// old offline installer's goglog.ini; Epic's .egstore folder; Steam's
+// steamapps path
+func storeOf(dir string) string {
+	if m, _ := filepath.Glob(filepath.Join(dir, "goggame-*.info")); len(m) > 0 {
+		return "GOG"
+	}
+	if exists(filepath.Join(dir, "goglog.ini")) {
+		return "GOG"
+	}
+	if exists(filepath.Join(dir, ".egstore")) {
+		return "Epic"
+	}
+	if strings.Contains(strings.ToLower(filepath.ToSlash(dir)), "/steamapps/common/") {
+		return "Steam"
+	}
+	return ""
 }
 
 // Epic: untested (none on Agon's PC); the launcher's manifests, by name

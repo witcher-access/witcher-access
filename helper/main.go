@@ -74,6 +74,14 @@
 // helper (what the start shortcut runs); a second copy started with it only
 // starts the game. speechqueue.txt says whether the game that runs is the
 // one the helper started, or one Steam started again.
+//
+// Build 598: updates (update.go, online.go, updatewin.go). The hidden flag
+// "-updatetest <path to Witcher-Access-X.Y.zip>" (for the maintainer only,
+// never shown to players; tools/release/RELEASING.md, "Testing an update on
+// your own PC") takes that zip and its .sig as release X.Y instead of asking
+// GitHub: no check, no download; the rest is the normal path, the signature
+// checked with the built-in update-test key (only), and the installer told
+// -updatetest.
 package main
 
 import (
@@ -94,7 +102,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0"
+// version: see version.go (made from tools/release/VERSION)
 
 type config struct {
 	voice     string
@@ -482,9 +490,18 @@ type app struct {
 	repPad    bool // the box's player used a controller last
 	repKeep   bool // repSay goes into the speech history (575: the reference code)
 
-	upd *updater // the update notice (575, online.go)
+	upd *updater // the update notice (575, online.go; 598: GitHub)
+
+	// the update question when the game closes (598, updatewin.go)
+	updSay   string // said once a screen reader has said the box's title
+	updSayAt time.Time
+	updGame  string  // the game's witcher3.exe, as last seen running
+	updDir   string  // the game's folder, for the installer
+	gameEnd  gameEnd // 598: how the game ended (its exit code), for speechqueue.txt
 
 	ad *adRunner // audio description of cutscenes (572, ad.go)
+
+	cue *cuePlayer // 591: a cue heard in the mod's settings (cue.go)
 }
 
 // tagged: the text after "[tag] " (or nothing, for a bare "[tag]")
@@ -532,6 +549,12 @@ func (a *app) handle(line string) {
 	} else if strings.HasPrefix(line, "[WAAD") {
 		a.adLine(line)
 		return
+	} else if t, ok := tagged(line, "[WACueHear]"); ok {
+		a.cueHear(t)
+		return
+	} else if t, ok := tagged(line, "[WAVoice]"); ok {
+		a.voiceTune(t) // 591: the Screen reader rows (voicetune.go)
+		return
 	} else {
 		return
 	}
@@ -552,6 +575,7 @@ func (a *app) adLine(line string) {
 	for _, c := range []struct{ tag, kind string }{
 		{"[WAADPlay]", "play"}, {"[WAADStop]", "stop"}, {"[WAADHold]", "hold"}, {"[WAADGo]", "go"},
 		{"[WAADFilm]", "film"}, {"[WAADFilmEnd]", "filmend"}, // 573
+		{"[WAADVol]", "vol"}, // 591: the clips' volume, per cent
 	} {
 		if t, ok := tagged(line, c.tag); ok {
 			a.ad.send(c.kind, t)
@@ -662,9 +686,40 @@ func main() {
 	fr := &front{}
 	a := &app{sp: sp, cfg: cfg, con: os.Stdout, lastWho: who,
 		gameWindow: fr.gameWindow, movePointer: movePointer, logPath: logPath,
-		upd: &updater{dir: exeDir(), base: onlineBase}}
+		upd: &updater{dirs: []string{exeDir(), out}, api: releasesAPI}}
 	if notes != nil {
 		a.notesPath = filepath.Join(out, "speechqueue.txt")
+	}
+	// 598: the files an update moved aside because they were in use
+	if gone, err := cleanAside(exeDir()); len(gone) > 0 || err != nil {
+		if len(gone) > 0 {
+			sp.noteFile("update: removed what the last update moved aside: " + strings.Join(gone, ", "))
+		}
+		if err != nil {
+			sp.noteFile("update: not all of what the last update moved aside could be removed: " + err.Error())
+		}
+	}
+	// 598: the update folder's older versions, and this one once installed
+	if root, err := updateRoot(); err == nil {
+		gone, err := cleanUpdates(root, version)
+		if len(gone) > 0 {
+			sp.noteFile("update: removed from " + root + ": " + strings.Join(gone, ", "))
+		}
+		if err != nil {
+			sp.noteFile("update: the update folder couldn't all be tidied: " + err.Error())
+		}
+		if src := updateTestFlag(os.Args[1:]); src != "" {
+			if rel, err := testUpdate(src, root); err != nil {
+				sp.noteFile("update test: " + src + " can't be used: " + err.Error())
+				sp.add("The update test couldn't start. Its reason is in the speech queue file.", 1, false)
+			} else {
+				a.upd.test = &rel
+				sp.noteFile(fmt.Sprintf("update test: %s (%d bytes) and its .sig copied into %s as release %s; no GitHub check",
+					src, rel.zipSize, filepath.Join(root, rel.version), rel.version))
+			}
+		}
+	} else if updateTestFlag(os.Args[1:]) != "" {
+		sp.noteFile("update test: no update folder: " + err.Error())
 	}
 	// audio description of cutscenes (572): its clips in ad\ next to the
 	// helper; the game's level found is kept in adlevel.txt while it is lowered
@@ -673,6 +728,8 @@ func main() {
 		sp.noteFile("ad: no ad folder next to the helper: cutscenes can't be described")
 	}
 	a.ad = startAD(adDir, filepath.Join(out, "adlevel.txt"))
+	// 591: the mod's sounds, heard in its settings (cue.go): cues\ next to the helper
+	a.cue = newCuePlayer(&waveOut{}, filepath.Join(exeDir(), "cues"), sp.noteFile)
 	adSpeak := func(t string) { sp.add(t, 1, false) }
 	a.ad.drain(sp.noteFile, adSpeak)
 	onConsoleClose(func() {
@@ -704,12 +761,22 @@ func main() {
 		return err == nil && modSwitchedOff(data)
 	}
 	tellOff := func() {
-		if watch.offSaid || !switchedOff() {
+		if watch.offSaid {
 			return
 		}
-		watch.offSaid = true
-		sp.note("mods.settings has the mod switched off")
-		sp.add(saySwitchedOff, 1, false)
+		data, err := os.ReadFile(modsFile)
+		switch {
+		case err != nil:
+		case modSwitchedOff(data):
+			watch.offSaid = true
+			sp.note("mods.settings has the mod switched off")
+			sp.add(saySwitchedOff, 1, false)
+		case modPartOff(data):
+			// 589: the pictures or the expansions' add-on off, the scripts on
+			watch.offSaid = true
+			sp.note("mods.settings has part of the mod switched off (pictures or expansions)")
+			sp.add(sayPartOff, 1, false)
+		}
 	}
 	tellOff()
 
@@ -755,6 +822,9 @@ func main() {
 			a.upd.hold(now.Add(updAfterBox)) // the box's words, waiting for a screen reader
 		}
 		a.upd.tick(sp, now)
+		if a.updTick(now) {
+			return // 598: the installer has started; it needs the helper closed
+		}
 
 		// the game starting (P1): a look at the running programs once a second
 		if cfg.gameStart && now.Sub(lastLook) >= time.Second {
@@ -772,8 +842,28 @@ func main() {
 		// did the mod load?
 		if now.Sub(lastWatch) >= time.Second {
 			lastWatch = now
-			if watch.process(gamePid(), startFlag, now) {
+			pid := gamePid()
+			if watch.process(pid, startFlag, now) {
 				tellOff()
+			}
+			// 598: the update question comes once the game has closed, and
+			// closes if the game starts again before it is answered
+			a.upd.game(pid != 0, now)
+			if pid != 0 && theUpd.running.Load() {
+				theUpd.gameStarted()
+			}
+			if code, ok, ended := a.gameEnd.look(pid); ended {
+				switch {
+				case !ok:
+					sp.note("the game has ended (its exit code couldn't be read)")
+				case code == 0:
+					sp.note("the game has ended normally (exit code 0)")
+				default:
+					sp.note(fmt.Sprintf("the game has ended with exit code %d (0x%X): not a normal close", code, code))
+				}
+			}
+			if pid != 0 && a.upd.rel != nil && a.updGame == "" {
+				a.updGame = runningGameExe()
 			}
 			// the update check (575): once, after the game's window is found
 			if !a.upd.started && findGameWindow() != 0 {

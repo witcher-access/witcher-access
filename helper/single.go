@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -78,6 +79,52 @@ func startGame(exe string) (uint32, error) {
 	pid := uint32(cmd.Process.Pid)
 	cmd.Process.Release()
 	return pid, nil
+}
+
+// startInstaller (598): the installed updater (the game's
+// WitcherAccessSpeech\Update Witcher Access.exe) with -update -zip <zip>
+// -game <game folder>, or where there is none, the update's own "Install
+// Witcher Access.exe" -update -game <game folder>; in a console of its own
+// (the helper closes as soon as it has started; the installer waits for
+// that before copying)
+func startInstaller(exe string, args []string) error {
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = filepath.Dir(exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_CONSOLE}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	cmd.Process.Release()
+	return nil
+}
+
+// gameEnd (598): how the game ended, from its exit code. The handle is
+// opened while the game runs (Windows keeps the code for as long as a
+// handle is open), and read once it has gone.
+type gameEnd struct {
+	h   windows.Handle
+	pid uint32
+}
+
+// look: pid is the game's process now (0: not running). ended: the game
+// watched before has gone, with its exit code; ok: the code could be read.
+func (g *gameEnd) look(pid uint32) (code uint32, ok, ended bool) {
+	if pid == g.pid {
+		return 0, false, false
+	}
+	if g.h != 0 {
+		ended = pid == 0 || pid != g.pid
+		ok = windows.GetExitCodeProcess(g.h, &code) == nil && code != 259 // 259: still running
+		windows.CloseHandle(g.h)
+		g.h = 0
+	}
+	g.pid = pid
+	if pid != 0 {
+		if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid); err == nil {
+			g.h = h
+		}
+	}
+	return code, ok, ended
 }
 
 // gamePid: the running witcher3.exe's process id (0 = not running)

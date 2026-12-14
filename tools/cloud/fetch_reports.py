@@ -158,7 +158,8 @@ def main():
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(".part")
         r = subprocess.run([npx, "wrangler@4", "r2", "object", "get", f"{BUCKET}/{o['key']}",
-                            "--file", str(tmp), "--remote"], capture_output=True, text=True)
+                            "--file", str(tmp), "--remote"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
         if r.returncode != 0 or not tmp.exists():
             failed += 1
             print(f"  FAILED {o['key']}: {(r.stderr or r.stdout).strip()[-300:]}")

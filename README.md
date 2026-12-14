@@ -22,9 +22,9 @@ Only `helper/online.go` may use the network. A test (`helper/netgate_test.go`)
 and the release builder stop the build if any other file in the helper or the
 installer imports a network package. The installer never connects.
 
-The helper connects at two moments, both to the mod's own service at
-`https://witcher-access.accessible-iptv-licence-server.workers.dev/`, over
-HTTPS:
+The helper connects at two moments, over HTTPS: reports go to the mod's own
+service at `https://witcher-access.accessible-iptv-licence-server.workers.dev/`,
+the update check to GitHub:
 
 1. **A problem report, only when the player chooses to send it.** "Report a
    problem" in the mod's menu opens a text box; the report is first saved as a
@@ -36,12 +36,22 @@ HTTPS:
    names are taken out of the logs before the zip is saved. The player hears
    a short reference code to quote on the Nexus page. Nothing is sent in the
    background and a failed send is not retried.
-2. **An update check, once each time the helper starts.** One request for the
-   latest version number (`GET /version`, nothing sent with it but the
-   helper's name and version in the User-Agent). If a newer release exists,
-   the helper says so once, after the game's main menu. To turn the check off,
-   put an empty file named `noupdatecheck.txt` in the `WitcherAccessSpeech`
-   folder in the game's folder; then no request is made at all.
+2. **An update check, once each time the helper starts.** One request to
+   GitHub's public API for this repository's latest release
+   (`GET https://api.github.com/repos/witcher-access/witcher-access/releases/latest`,
+   no token, nothing sent with it but the helper's name and version in the
+   User-Agent). If a newer release exists, the helper says so once, after the
+   game's main menu; nothing is downloaded during play. When the game
+   closes, a small window asks; only on Enter (or A) does the helper download
+   the release's zip and its `.sig` from github.com (redirects followed only
+   to GitHub's own download hosts), check the Ed25519 signature over the
+   zip's SHA-256 against the public key built into the helper, unpack it into
+   `%LOCALAPPDATA%\WitcherAccess\update\<version>\` and start its installer.
+   A zip that fails the check is deleted and nothing is installed. To turn the
+   check off, press N in that window, or put an empty file named
+   `noupdatecheck.txt` in the `WitcherAccessSpeech` folder in the game's
+   folder; then no request is made at all. The mod's service below is used
+   for problem reports only.
 
 The service stores each report in a private Cloudflare R2 bucket that only
 the mod's maker can read. Reports are deleted automatically after 90 days.
