@@ -4,4 +4,4 @@ package main
 
 // version: this program's version (598: one source for the helper, the
 // installer, the release zip's name and the GitHub release's tag)
-const version = "1.0"
+const version = "1.0.1"
