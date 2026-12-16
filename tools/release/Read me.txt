@@ -1,7 +1,7 @@
 Made with the Witcher III Modding Tool, developed and released by CD PROJEKT RED for use with The Witcher III: Wild Hunt. © 2014 and ™ CD PROJEKT RED. All rights reserved. Check out the Witcher III Modding Tool here: [http://redkit.cdprojektred.com/]
 This is an unofficial fan work and is not approved or endorsed by CD PROJEKT RED.
 
-Witcher Access 1.1
+Witcher Access 1.1.1
 
 Witcher Access makes The Witcher 3 playable by ear, for blind and low-vision players. The game speaks through your screen reader (NVDA or JAWS) or, without one, the Windows voice. We have tried NVDA and the Windows voice; JAWS is supported but not yet tried by us. It starts on a small practice island, Lantern Isle, before the story begins.
 

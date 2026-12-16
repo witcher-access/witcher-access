@@ -2,8 +2,10 @@ r"""Make the release zip, "Witcher-Access-1.0.zip" (the version from
 tools/release/VERSION, 598), and its signature "Witcher-Access-1.0.zip.sig".
 
 Inside: "Install Witcher Access.exe" (built from installer/), "Read me.txt"
-(tools/release/Read me.txt), the four release texts (docs/release) and the
-folder "payload": the mod, with a manifest
+(tools/release/Read me.txt), "What's new.txt" (tools/release/What's new.txt,
+815: every version's additions and fixes, newest first; the game reads the
+same text from witcheraccess_whatsnew_text.ws, made by whatsnew_ws.py), the
+four release texts (docs/release) and the folder "payload": the mod, with a manifest
 of every file's md5 and size, and the key list.
 
 The payload, laid out as in the game folder:
@@ -39,7 +41,9 @@ The gates. Any one of them stops the build, and no zip is made:
      others; every clip is a 16-bit PCM WAV, or an Ogg Vorbis mono at 24 kHz (574),
      with a name the helper accepts, and no clip is there as both
   2. one version number: tools/release/VERSION, helper/version.go,
-     installer/version.go, their Windows version, --version, Read me.txt
+     installer/version.go, their Windows version, --version, Read me.txt;
+     (815) What's new.txt's first section is this version, it has no "Next
+     update" section, and the game's What's new script matches it
   3. the installed helper was built from the helper in the repository
   4. the release scripts: nothing uses what is taken out, no words name a
      console command or the mod's builders
@@ -65,8 +69,9 @@ It reads the game folder only; it writes under the output folder (default
 C:\Mods\release, outside the repository).
 
 --check-only runs the gates that need only the repository (2's version
-numbers, the release texts, the credits, the network) and stops: no game
-folder, no build. The placeholder address and account are only noted there.
+numbers and the What's new script, the release texts, the credits, the
+network) and stops: no game folder, no build. The placeholder address and
+account are only noted there.
 
 --dry DIR makes everything in DIR/Witcher-Access-<version> except the zip. The
 gates on what is installed (1 and 3) then only say what they would stop on, and
@@ -112,6 +117,7 @@ import cues as cuelib  # 591
 import leaks
 import make_version_syso
 import release_scripts
+import whatsnew_ws  # 815
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 GAME = r"E:\SteamLibrary\steamapps\common\The Witcher 3"
@@ -147,7 +153,8 @@ SIGNING_TEST = r"C:\Mods\signing\witcher-access-update-test.key"  # --test-updat
 KEY_GO = os.path.join(REPO, "helper", "updsig", "key.go")
 SIGN_TOOL = os.path.join(REPO, "tools", "release", "sign")
 TEXTS = ["manual.html", "credits.txt", "licence.txt", "known-faults.txt"]
-TOP = [INSTALLER, "Read me.txt", "payload"] + TEXTS
+WHATSNEW = "What's new.txt"  # 815: beside the Read me, from tools/release
+TOP = [INSTALLER, "Read me.txt", WHATSNEW, "payload"] + TEXTS
 # the modding tool's licence asks for this at the start of the read me, word for word
 NOTICE = ("Made with the Witcher III Modding Tool, developed and released by CD PROJEKT RED for use with The Witcher III: "
           "Wild Hunt. \u00a9 2014 and \u2122 CD PROJEKT RED. All rights reserved. Check out the Witcher III Modding Tool here: "
@@ -283,7 +290,7 @@ def gate_contents(stage):
     for d, _, names in os.walk(stage):
         for n in names:
             rel = os.path.relpath(os.path.join(d, n), stage)
-            if rel in TEXTS or rel == "Read me.txt":
+            if rel in TEXTS or rel in ("Read me.txt", WHATSNEW):
                 continue
             parts = rel.lower().split("\\")
             if set(parts[:-1]) & {"docs", "tools"} or n.lower().endswith((".bat", ".cmd", ".ps1", ".sh")):
@@ -354,6 +361,7 @@ def gate_version(version):
     with open(os.path.join(REPO, "tools", "release", "Read me.txt"), encoding="utf-8") as f:
         if ("Witcher Access " + version + "\n") not in f.read():
             bad.append("version: tools/release/Read me.txt doesn't name Witcher Access %s on a line of its own" % version)
+    bad += gate_whatsnew_version(version)
     return bad
 
 
@@ -846,6 +854,21 @@ def gate_network(placeholder_stops=True):
     return bad
 
 
+def gate_whatsnew():
+    """815: the game's What's new script is made from What's new.txt and VERSION"""
+    bad = whatsnew_ws.check()
+    return [bad] if bad else []
+
+
+def gate_whatsnew_version(version):
+    """815: What's new names the version being built in its first heading"""
+    try:
+        bad = whatsnew_ws.release_problems(version)
+    except whatsnew_ws.WhatsNewError as e:
+        bad = "What's new.txt: %s" % e
+    return [bad] if bad else []
+
+
 def check_only(a):
     """the gates that need only the repository"""
     hard = gate_version(a.version)
@@ -853,9 +876,10 @@ def check_only(a):
     hard += gate_credits()
     hard += gate_network(placeholder_stops=False)
     hard += gate_update_key()
+    hard += gate_whatsnew()
     if hard:
         raise Stop("\n  ".join(hard))
-    print("Check only: the version numbers, the release texts, the credits, the network gate and the update key pass.")
+    print("Check only: the version numbers, What's new, the release texts, the credits, the network gate and the update key pass.")
 
 
 def release(a):
@@ -906,6 +930,7 @@ def release(a):
     hard += gate_credits()
     hard += gate_network()
     hard += gate_update_key()
+    hard += gate_whatsnew()
     if soft and not dry and not test:
         hard = soft + hard
     for l in soft if dry or test else []:
@@ -952,6 +977,10 @@ def release(a):
         readme = f.read()
     with open(os.path.join(stage, "Read me.txt"), "w", encoding="utf-8", newline="\r\n") as f:
         f.write(readme)  # Windows line ends, whatever the checkout has
+    with open(os.path.join(REPO, "tools", "release", WHATSNEW), encoding="utf-8") as f:
+        news = f.read()
+    with open(os.path.join(stage, WHATSNEW), "w", encoding="utf-8", newline="\r\n") as f:
+        f.write(news)  # 815: the same, as the Read me
     for n in TEXTS:
         copy(os.path.join(REPO, "docs", "release", n), os.path.join(stage, n))
 

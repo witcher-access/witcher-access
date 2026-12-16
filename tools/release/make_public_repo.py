@@ -37,6 +37,7 @@ DEFAULT_OUT = os.path.join(os.path.dirname(REPO), "Witcher3-Access-public")
 PATHS = ["helper", "installer", "tools/cloud",
          "tools/release/leaks.py", "tools/release/make_release.py", "tools/release/make_version_syso.py",
          "tools/release/make_wa_keys.py", "tools/release/release_scripts.py", "tools/release/Read me.txt",
+         "tools/release/What's new.txt", "tools/release/whatsnew_ws.py",
          "tools/release/make_public_repo.py"]
 EXTRA = ["README.md", "LICENSE", ".gitignore"]
 AUTHOR = ["-c", "user.name=Witcher Access", "-c", "user.email=noreply@witcher-access.invalid"]

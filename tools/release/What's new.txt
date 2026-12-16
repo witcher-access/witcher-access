@@ -1,0 +1,50 @@
+Witcher Access: what's new
+
+Every version, newest first: what was added and what was fixed.
+In the game, the same list is in the Witcher Access menu, under What's new.
+
+Version 1.1.1, 16 December 2026
+Added
+- What's new: every version's additions and fixes, in the download and in the Witcher Access menu, one line at a time.
+- After an update, the opening screen says the mod was updated and where to find what's new, at up to three game starts or until you open it.
+- The Witcher Senses give one clue at a time, the one nearest the quest's marker, and leave out the clues you have already examined.
+- When a quest asks you to escort or follow someone, the guide leads to where you are going, not to the person beside you.
+Fixed
+- In high contrast, chests hidden in tree logs and stumps get their coloured ball.
+- Escorting someone no longer says you have arrived, and locks and unlocks the camera, every few seconds.
+
+Version 1.1, 16 December 2026
+Added
+- Lantern Isle rebuilt: seven lanterns and seven side lessons, with a recorded narrator who speaks first.
+- On the island, quick sign casting is offered before the signs, a tracked side lesson leads you to its start, and swimming and diving are taught.
+- The island's narrator and people have recorded voices. Each has a volume row in the Witcher Access settings; at 0 your screen reader reads their words instead.
+- On a controller, clicking both sticks together in a fight or while climbing is the mod's. Photo mode is no longer on the sticks.
+- When the way in is a wall you can break, the guide leads you to it, says the keys for Aard, then goes on through the gap.
+- The game's second kind of breakable wall is known too.
+Fixed
+- Something far above or below you says its height, for example 12 metres above you, instead of inside, no way in.
+
+Version 1.0.1, 15 December 2026
+Added
+- Walls you can break: the scanner names them, and when something is shut in behind one, the guide says so and tells you what to do.
+- The map says when a place is finished: cleared, claimed or used after its name.
+- The help at merchants and craftsmen says that what you are wearing is never listed for selling or dismantling.
+- The mod works while swimming and diving.
+- Level and experience on the status key.
+- Boats that sail themselves.
+Fixed
+- Saving works after fights. After the mod slowed an enemy's fast blow, the game refused every save until a save was loaded.
+- Walking to a place from the map: being near it now counts as there, and the mod no longer says such a place is inside, behind this wall.
+- The beacon no longer repeats the same words over and over.
+- The words at the end of a route are no longer lost behind other speech.
+
+Version 1.0, for testers
+Added
+- Speech for the game's menus and screens, the map, shops, crafting and Gwent.
+- Walking by sound: the scanner, the bell and the guide, with turn calls and a camera lock.
+- Riding and boat travel.
+- Combat sounds, audio description of cutscenes and high contrast for low vision.
+- The climb tone, the gap sound, menus as lists and your own settings menu.
+- Every feature works with the keyboard and with a controller.
+- Lantern Isle to learn the mod, and the combat arena.
+- Problem reports sent online if you choose, and each new version offered when you close the game.
