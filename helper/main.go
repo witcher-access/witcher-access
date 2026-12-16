@@ -14,6 +14,9 @@
 //	[WASpeechG] text   -> level 3 (guidance): cuts off only level 3; behind
 //	                      anything else it waits (only the newest), and is
 //	                      dropped after waiting 2 seconds
+//	[WASpeechI] text   -> (994) the step's instruction, a lesson line (lesson.go)
+//	[WASpeechL] text   -> (994) any other lesson line, kept in order
+//	[WALnPass] id	  -> (994) the step has passed: a cut line isn't said again
 //	[WASpeechC] text   -> (0.4) level 1: drops what is waiting (levels 1 and
 //	                      3; waiting events stay) without cutting off what is
 //	                      being said, then says text after it. With no text,
@@ -502,6 +505,8 @@ type app struct {
 	ad *adRunner // audio description of cutscenes (572, ad.go)
 
 	cue *cuePlayer // 591: a cue heard in the mod's settings (cue.go)
+
+	cast *caster // 992: the characters' recorded voices (cast.go)
 }
 
 // tagged: the text after "[tag] " (or nothing, for a bare "[tag]")
@@ -516,6 +521,24 @@ func tagged(line, tag string) (string, bool) {
 }
 
 func (a *app) handle(line string) {
+	if a.castLine(line) { // 992: [WACast] and [WACastVol]
+		return
+	}
+	// 992: a [WACast] mark is for the next speech line, if it is [WASpeech]
+	// or [WASpeechQ]; another speech line drops it (other scripts' lines
+	// between are left alone; an old mark goes by castMarkAge)
+	var clip *castClip
+	if a.cast != nil {
+		_, cut := tagged(line, "[WASpeech]")
+		_, queued := tagged(line, "[WASpeechQ]")
+		_, instr := tagged(line, "[WASpeechI]")
+		_, les := tagged(line, "[WASpeechL]")
+		if cut || queued || instr || les {
+			clip = a.cast.take()
+		} else if strings.HasPrefix(line, "[WASpeech") {
+			a.cast.drop()
+		}
+	}
 	var text string
 	interrupt := true
 	lvl := 1
@@ -530,10 +553,25 @@ func (a *app) handle(line string) {
 	} else if t, ok := tagged(line, "[WASpeechG]"); ok {
 		text = t
 		lvl = 3
+	} else if t, ok := tagged(line, "[WASpeechI]"); ok {
+		// 994: the step's instruction, a lesson line (lesson.go, ruling 60)
+		a.voiceCheck()
+		fmt.Fprintln(a.con, "> lesson, instruction:", t)
+		a.sp.addLesson(t, true, clip)
+		return
+	} else if t, ok := tagged(line, "[WASpeechL]"); ok {
+		a.voiceCheck()
+		fmt.Fprintln(a.con, "> lesson:", t)
+		a.sp.addLesson(t, false, clip)
+		return
+	} else if t, ok := tagged(line, "[WALnPass]"); ok {
+		a.sp.lessonPass(t)
+		return
 	} else if t, ok := tagged(line, "[WASpeechC]"); ok {
 		a.voiceCheck()
 		fmt.Fprintln(a.con, "> clear,", t)
 		a.sp.clearWaiting()
+		a.sp.cutClip() // 993: a clip playing is cut too (ruling 44); the spoken voice is not
 		a.sp.add(t, 1, false)
 		return
 	} else if t, ok := tagged(line, "[WASpeechH]"); ok {
@@ -560,7 +598,12 @@ func (a *app) handle(line string) {
 	}
 	a.voiceCheck()
 	fmt.Fprintln(a.con, ">", lvl, text)
-	a.sp.add(text, lvl, interrupt)
+	a.sp.addCast(text, lvl, interrupt, clip) // 992: clip nil: spoken, as add
+	if a.cast != nil {
+		if w := a.cast.told(); w != "" {
+			a.sp.add(w, 1, false) // the voices missing, once a run
+		}
+	}
 	if a.upd != nil {
 		a.upd.menuSpoke(text, time.Now())
 	}
@@ -730,6 +773,14 @@ func main() {
 	a.ad = startAD(adDir, filepath.Join(out, "adlevel.txt"))
 	// 591: the mod's sounds, heard in its settings (cue.go): cues\ next to the helper
 	a.cue = newCuePlayer(&waveOut{}, filepath.Join(exeDir(), "cues"), sp.noteFile)
+	// 992: the characters' recorded voices: voices\ next to the helper, their
+	// own waveOut, the game's dip through the AD's engine
+	a.cast = newCaster(&waveOut{}, a.ad, filepath.Join(exeDir(), "voices"), sp.noteFile)
+	sp.cast = a.cast
+	// 993: the sound device made ready now, not at the first clip
+	if err := waveOutWarm(); err != nil {
+		sp.noteFile("cast: the sound device couldn't be opened to make it ready: " + err.Error())
+	}
 	adSpeak := func(t string) { sp.add(t, 1, false) }
 	a.ad.drain(sp.noteFile, adSpeak)
 	onConsoleClose(func() {

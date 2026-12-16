@@ -26,7 +26,9 @@ The payload, laid out as in the game folder:
   outside the repository and never kept in it), and WitcherAccessSpeech\cues\*.wav
   (591): one wav per sound event of the mod, built by cues.py from audio/sounds
   with the event's own volume, which the helper plays when a
-  cue is heard in the mod's settings (helper/cue.go). Never the helper's logs, speechqueue.txt or backups,
+  cue is heard in the mod's settings (helper/cue.go), and (1.1)
+  WitcherAccessSpeech\voices\index.txt and <who>\<vid>.ogg, the recorded
+  voices of Lantern Isle's narrator and people (helper/cast.go), from --voices. Never the helper's logs, speechqueue.txt or backups,
   and never general.ini (strangers don't get the console).
 
 The gates. Any one of them stops the build, and no zip is made:
@@ -121,6 +123,11 @@ EXPANSIONS = r"mods\modWitcherAccessExpansions"  # 570: its own mod folder, from
 # outside the repository, shipped to WitcherAccessSpeech\ad
 AD = r"C:\Mods\Witcher3-Access-ad\tools\ad\out\ship\ad"
 AD_REL = r"WitcherAccessSpeech\ad"
+# 1.1: the characters' and the lessons' narrator's recorded voices (992, 993):
+# made outside the repository, shipped to WitcherAccessSpeech\voices
+# (helper/cast.go: voices\index.txt and voices\<who>\<vid>.ogg)
+VOICES = r"C:\Mods\Witcher3-Access-research\voices\out\ship\voices"
+VOICES_REL = r"WitcherAccessSpeech\voices"
 AD_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # helper/ad.go's adName: nothing that leaves the folder, at most 64
 SCRIPTS = r"mods\modWitcherAccess\content\scripts\local"
 STRINGS = r"mods\modWitcherAccess\content"
@@ -282,7 +289,8 @@ def gate_contents(stage):
             if set(parts[:-1]) & {"docs", "tools"} or n.lower().endswith((".bat", ".cmd", ".ps1", ".sh")):
                 bad.append(rel + " must not be in the zip")
             h = md5_text(os.path.join(d, n))
-            if h in own:
+            if h in own and not (os.path.normcase(rel) == os.path.normcase(os.path.join("payload", VOICES_REL, "index.txt"))
+                                 and own[h] == "tools/voices/out/ship/voices/index.txt"):  # 1.1: the voices' index, kept in both
                 bad.append("%s is the repository's %s: it must not be in the zip" % (rel, own[h]))
     return bad
 
@@ -539,6 +547,50 @@ def ad_files(ad):
     return out, bad
 
 
+def voice_files(voices):
+    """1.1: the recorded voices: (where it is read from, its path in the game
+    folder), and what is wrong with them. Every line of index.txt has its clip,
+    every clip is in index.txt, every clip is Ogg Vorbis mono at 24 kHz."""
+    if not os.path.isdir(voices):
+        return [], ["voices: no voices folder: " + voices + " (give it with --voices)"]
+    idx = os.path.join(voices, "index.txt")
+    if not os.path.isfile(idx):
+        return [], ["voices: no index.txt in " + voices]
+    out, bad, want = [(idx, os.path.join(VOICES_REL, "index.txt"))], [], set()
+    with open(idx, encoding="utf-8") as f:
+        for n, l in enumerate(f.read().splitlines(), 1):
+            if not l.strip() or l.startswith("#"):
+                continue
+            p = l.split(";")
+            if len(p) != 4 or not AD_NAME.match(p[0]) or not AD_NAME.match(p[1]):
+                bad.append("voices: index.txt line %d not understood: %s" % (n, l))
+                continue
+            want.add(os.path.normcase(os.path.join(p[1], p[0] + ".ogg")))
+    have = set()
+    for who in sorted(os.listdir(voices)):
+        d = os.path.join(voices, who)
+        if who == "index.txt":
+            continue
+        if not os.path.isdir(d) or not AD_NAME.match(who):
+            bad.append("voices: not a speaker's folder: " + who)
+            continue
+        for n in sorted(os.listdir(d)):
+            f = os.path.join(d, n)
+            if not re.match(r"^[A-Za-z0-9_-]{1,64}\.ogg$", n) or not os.path.isfile(f):
+                bad.append("voices: not a clip: %s\\%s" % (who, n))
+                continue
+            with open(f, "rb") as h:
+                why = ogg_head(h.read(512))
+            if why:
+                bad.append("voices: %s\\%s: %s" % (who, n, why))
+                continue
+            have.add(os.path.normcase(os.path.join(who, n)))
+            out.append((f, os.path.join(VOICES_REL, who, n)))
+    bad += ["voices: in index.txt, but no clip: " + x for x in sorted(want - have)]
+    bad += ["voices: a clip not in index.txt: " + x for x in sorted(have - want)]
+    return out, bad
+
+
 def gate_shipped(game, files):
     """gate 1 for what isn't read from the game folder: is it what's installed?"""
     bad = []
@@ -551,16 +603,16 @@ def gate_shipped(game, files):
     return bad
 
 
-def gate_ad_extra(game, clips):
-    """gate 1: clips installed on the PC that --ad doesn't ship"""
-    root = os.path.join(game, AD_REL)
+def gate_ad_extra(game, clips, rel_root=AD_REL, what="--ad"):
+    """gate 1: clips installed on the PC that --ad (or --voices) doesn't ship"""
+    root = os.path.join(game, rel_root)
     ship = {os.path.normcase(rel) for _, rel in clips}
     bad = []
     for d, _, names in os.walk(root):
         for n in names:
             rel = os.path.relpath(os.path.join(d, n), game)
             if os.path.normcase(rel) not in ship:
-                bad.append("installed, but not in --ad: " + rel)
+                bad.append("installed, but not in %s: %s" % (what, rel))
     return sorted(bad)
 
 
@@ -830,13 +882,16 @@ def release(a):
     # gates 1 to 3
     expansions = os.path.abspath(a.expansions or os.path.join(a.game, EXPANSIONS))
     clips, hard = ad_files(os.path.abspath(a.ad))
+    voices, voice_bad = voice_files(os.path.abspath(a.voices))
+    hard += voice_bad
     cues, cue_bad = cuelib.cue_files()
     hard += cue_bad
     soft = gate_installed(a.game)
-    shipped = list(clips)
+    shipped = list(clips) + list(voices)
     if os.path.normcase(expansions) != os.path.normcase(os.path.join(a.game, EXPANSIONS)):
         shipped += [x for x in mod_files(a.game, expansions) if x[1].startswith(EXPANSIONS + os.sep)]
-    soft += gate_shipped(a.game, shipped) + gate_ad_extra(a.game, clips) + cuelib.gate(a.game, cues)
+    soft += gate_shipped(a.game, shipped) + gate_ad_extra(a.game, clips) + \
+        gate_ad_extra(a.game, voices, VOICES_REL, "--voices") + cuelib.gate(a.game, cues)
     hard += gate_early(a.game) + gate_folders(a.game, expansions)
     helper_bad = gate_helper(os.path.join(a.game, HELPER), a.version)
     soft += helper_bad
@@ -902,7 +957,7 @@ def release(a):
 
     # the payload, read from the game folder
     files = [os.path.join(SCRIPTS, n) for n in os.listdir(scripts)]
-    for src, rel in mod_files(a.game, expansions) + clips:
+    for src, rel in mod_files(a.game, expansions) + clips + voices:
         copy(src, os.path.join(payload, rel))
         files.append(rel)
     cuelib.write(os.path.join(payload, cuelib.CUES_REL), cues)  # 591: one per sound event, with its volume
@@ -912,6 +967,8 @@ def release(a):
     print("Audio description: %d clips (%d Ogg, %d WAV), %d timing files from %s" % (
         sum(r.endswith((".ogg", ".wav")) for _, r in clips), sum(r.endswith(".ogg") for _, r in clips),
         sum(r.endswith(".wav") for _, r in clips), sum(r.endswith("timing.txt") for _, r in clips), os.path.abspath(a.ad)))
+    print("Recorded voices: %d clips, %.1f MB, from %s" % (
+        len(voices) - 1, sum(os.path.getsize(s) for s, _ in voices) / 1e6, os.path.abspath(a.voices)))
     for rel in (XML, HELPER):
         if rel == HELPER and (helper_bad or test):
             # dry or a test update only (a real build has stopped): the helper
@@ -1013,6 +1070,7 @@ def main():
     ap.add_argument("--dry", metavar="DIR", help="everything but the zip, in DIR")
     ap.add_argument("--no-compile", action="store_true", help="dry only: leave the compiler out")
     ap.add_argument("--ad", default=AD, help="the audio description's clips: a folder of <cutscene>\\NN.ogg (or NN.wav)")
+    ap.add_argument("--voices", default=VOICES, help="1.1: the recorded voices: index.txt and <who>\\<vid>.ogg")
     ap.add_argument("--expansions", help="the modWitcherAccessExpansions folder (default: the game folder's)")
     ap.add_argument("--check-only", action="store_true", help="only the gates that need the repository alone, then stop")
     ap.add_argument("--key", default=SIGNING, help="the update key's private half (598)")

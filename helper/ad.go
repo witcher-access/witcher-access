@@ -304,6 +304,9 @@ type adEngine struct {
 
 	level float64 // 591: the clips' volume, 0.25 to 1 (the game's Audio description volume row)
 
+	castDip bool      // 992: the game is down only for a character's voice (cast.go)
+	castAt  time.Time // its last castdown (a dip not asked for in castDipMax comes up)
+
 	film     *adFilm                      // a film being described (adfilm.go); nil none
 	filmSaid bool                         // its missing description spoken (once a run)
 	readFile func(string) ([]byte, error) // timing.txt
@@ -366,10 +369,11 @@ func (e *adEngine) startFade(to float64, d time.Duration, now time.Time) {
 	e.fade = adFade{from: e.fade.level(now), to: to, at: now, dur: d}
 }
 
-// up: the game back up over 1.5 s; any hold ends
+// up: the game back up over 1.5 s; any hold ends. 992: not while the game is
+// down only for a character's voice: that dip ends with its own castup
 func (e *adEngine) up(now time.Time) {
 	e.hold, e.holdTill, e.holdLeft = false, time.Time{}, 0
-	if e.lowered() {
+	if e.lowered() && !e.castDip {
 		e.startFade(0, adUpTime, now)
 	}
 }
@@ -401,6 +405,10 @@ func (e *adEngine) cmd(kind, arg string, now time.Time) {
 		e.filmEnd(arg, now)
 	case "vol":
 		e.setLevel(arg)
+	case "castdown": // 992
+		e.castDown(now)
+	case "castup":
+		e.castUp(now)
 	}
 	e.apply(now)
 }
@@ -450,32 +458,71 @@ func (e *adEngine) playClip(p adPlay, now time.Time) (played, down bool) {
 		return false, false
 	}
 	e.clip, e.hold = name, p.hold
-	if e.bases == nil {
-		pid := e.pid()
-		if pid == 0 {
-			e.note("ad: play " + name + ", the game isn't running: not lowered")
-			return true, false
-		}
-		levels, err := e.vol.open(pid)
-		if err != nil {
-			e.note("ad: play " + name + ", the game's sound wasn't found, not lowered: " + err.Error())
-			return true, false
-		}
-		e.bases, e.gamePid, e.misses, e.lastSet, e.touched = levels, pid, 0, 0, false
-		e.fade = adFade{}
-		if e.pending != nil {
-			// a closed game, an earlier run or a failed restore left it
-			// lowered: the levels found then are the ones to go back to,
-			// and the fade starts from where the game is now
-			e.bases = fitLevels(levels, e.pending)
-			db := downNow(e.bases, levels)
-			e.fade, e.lastSet, e.touched = adFade{from: db, to: db}, db, true
-			e.pending = nil
-		}
-		e.state.save(e.bases)
+	e.castDip = false // 992: the audio description takes the level over, from where it is
+	if e.bases == nil && !e.openGame("play "+name) {
+		return true, false
 	}
 	e.startFade(p.db, adDownTime, now)
 	return true, true
+}
+
+// openGame: the game's sessions opened and the levels found kept (and in
+// adlevel.txt); false when the game or its sound isn't there (noted)
+func (e *adEngine) openGame(what string) bool {
+	pid := e.pid()
+	if pid == 0 {
+		e.note("ad: " + what + ", the game isn't running: not lowered")
+		return false
+	}
+	levels, err := e.vol.open(pid)
+	if err != nil {
+		e.note("ad: " + what + ", the game's sound wasn't found, not lowered: " + err.Error())
+		return false
+	}
+	e.bases, e.gamePid, e.misses, e.lastSet, e.touched = levels, pid, 0, 0, false
+	e.fade = adFade{}
+	if e.pending != nil {
+		// a closed game, an earlier run or a failed restore left it
+		// lowered: the levels found then are the ones to go back to,
+		// and the fade starts from where the game is now
+		e.bases = fitLevels(levels, e.pending)
+		db := downNow(e.bases, levels)
+		e.fade, e.lastSet, e.touched = adFade{from: db, to: db}, db, true
+		e.pending = nil
+	}
+	e.state.save(e.bases)
+	return true
+}
+
+// castDown (992): a character's clip (cast.go) asks for the game a little
+// lower. The audio description always wins: while it has a clip, a hold, a
+// film or a pause, or has the game lowered, the level is left to it. A Play
+// during a cast dip takes over from where the level is (playClip), and its
+// own fade brings the game back; the cast's castup is then ignored.
+func (e *adEngine) castDown(now time.Time) {
+	if e.castDip {
+		e.castAt = now // asked for again
+		return
+	}
+	if e.clip != "" || e.film != nil || e.paused || !e.holdTill.IsZero() || e.lowered() {
+		e.note("ad: a character's voice: the audio description has the game's level, left to it")
+		return
+	}
+	if e.bases == nil && !e.openGame("a character's voice") {
+		return
+	}
+	e.castDip, e.castAt = true, now
+	e.startFade(castDipDB, castDownTime, now)
+	e.note("ad: a character's voice, game down " + dbText(castDipDB) + " dB")
+}
+
+// castUp (992): the cast's voices are over: the game back up over 1 s
+func (e *adEngine) castUp(now time.Time) {
+	if !e.castDip {
+		return
+	}
+	e.castDip = false
+	e.startFade(0, castUpTime, now)
 }
 
 // endClip: a missing clip: as if the clip had ended, with no hold
@@ -488,7 +535,7 @@ func (e *adEngine) endClip(now time.Time) {
 }
 
 func (e *adEngine) stop(why string, now time.Time) {
-	if e.clip == "" && !e.lowered() {
+	if e.clip == "" && (!e.lowered() || e.castDip) { // 992: a cast dip isn't the AD's
 		e.paused = false
 		return // idle (one comes at every spawn and load)
 	}
@@ -544,6 +591,10 @@ func (e *adEngine) tick(now time.Time) {
 		e.stop("paused for 5 minutes with no word to carry on", now)
 	}
 	e.filmTick(now)
+	if e.castDip && now.Sub(e.castAt) >= castDipMax { // 992: the helper's cast went quiet
+		e.castUp(now)
+		e.note("ad: a character's voice dip not asked for in 60 s, game back up")
+	}
 	if e.clip != "" && !e.paused && !e.snd.playing() {
 		e.clip = ""
 		if e.hold && e.lowered() {
@@ -568,6 +619,7 @@ func (e *adEngine) release() (bases []float32, touched bool, pid uint32) {
 	bases, touched, pid = e.bases, e.touched, e.gamePid
 	e.vol.close()
 	e.bases, e.touched, e.lastSet, e.fade, e.misses = nil, false, 0, adFade{}, 0
+	e.castDip = false // 992
 	return
 }
 

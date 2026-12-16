@@ -24,6 +24,33 @@ type speaker struct {
 	curText string    // the line being said
 	curWho  string    // the voice saying it
 
+	// 992: the characters' recorded voices (cast.go); nil none
+	cast      *caster
+	curClip   *castClip     // the clip playing in the line's place; nil none
+	endAt     time.Time     // when the last line or clip ended (NVDA and JAWS: its guess)
+	endReader bool          // it was said by NVDA or JAWS
+	endClip   bool          // it was a clip
+	endNarr   bool          // 993: it was the narrator's clip (no gap after it)
+	endGuess  time.Duration // an NVDA or JAWS line's guessed length
+	adWaitAt  time.Time     // the next clip waiting for an AD clip since
+
+	// 994: the lesson line (lesson.go, ruling 60)
+	les      []qline        // lesson lines waiting, in order
+	curLes   bool           // the line being said is a lesson line
+	curInstr bool           // ... the step's instruction
+	curPress bool           // the line being said came from the player's press
+	curItem  qline          // the line being said, to say again
+	freeAt   time.Time      // when the voice last fell quiet (an end or a cut)
+	rep      *qline         // a lesson line cut early, to say again; nil none
+	repN     map[string]int // how often each line has been said again this step
+	lastIns  string         // the last instruction
+	passed   bool           // the engine marked the step as passed
+	held     *qline         // 997: the mod's newest line, held while the narrator speaks; nil none
+	heldName string         // 997c: the last short line held in the held line's burst (a menu item's name)
+	heldLast time.Time      // 997c: when the last held line came in
+	lesWaitTill time.Time   // 997d: a lesson line waits for a press's line until then; zero none
+	lesWaited   bool        // 997d: it waited: it starts before the lines held meanwhile
+
 	// the speech history (0.4, P22): the last lines of levels 1 and 2, oldest
 	// first, to hear again
 	hist    []hline
@@ -37,7 +64,13 @@ type qline struct {
 	text string
 	lvl  int
 	at   time.Time
-	hn   int // its number in the history, 0 none
+	hn   int       // its number in the history, 0 none
+	clip *castClip // 992: played in the text's place; nil none
+
+	press bool // 994: it cut in ([WASpeech]): what the player's press caused
+	ahead bool // 997: a held line newer than the lesson lines waiting: it goes before them
+	les   bool // 994: a lesson line
+	instr bool // 994: the step's instruction
 }
 
 type hline struct {
@@ -52,7 +85,7 @@ func newSpeaker(v voice, con, notes io.Writer, histMax int) *speaker {
 	if con == nil {
 		con = io.Discard
 	}
-	return &speaker{v: v, now: time.Now, con: con, notes: notes, histMax: histMax}
+	return &speaker{v: v, now: time.Now, con: con, notes: notes, histMax: histMax, repN: map[string]int{}}
 }
 
 // how long a line takes to say, roughly (NVDA and JAWS don't tell): the
@@ -83,6 +116,9 @@ func (s *speaker) busy() bool {
 	if s.curLvl == 0 {
 		return false
 	}
+	if s.curClip != nil { // 992: until the clip ends
+		return s.cast.playing() && s.now().Sub(s.curAt) < s.curClip.dur()+5*time.Second
+	}
 	// (review: a voice that never says it has finished holds nothing up for
 	// long)
 	if s.now().Sub(s.curAt) > 3*sayTime(s.curText)+2*time.Second {
@@ -101,8 +137,13 @@ func (s *speaker) busy() bool {
 
 // stop cuts off what is being said
 func (s *speaker) stop() {
-	s.v.stop()
-	s.curLvl = 0
+	if s.curClip != nil { // 992: a clip fades out over 0.1 s (993: the narrator's at once)
+		s.cast.cut(s.curClip)
+	} else {
+		s.v.stop()
+	}
+	s.curLvl, s.curClip, s.endReader, s.endClip, s.endNarr = 0, nil, false, false, false
+	s.curLes, s.curInstr, s.curPress = false, false, false
 }
 
 // put adds a line to the waiting lines after every one of its level or more
@@ -123,6 +164,16 @@ func (s *speaker) add(text string, lvl int, interrupt bool) {
 }
 
 func (s *speaker) addLine(text string, lvl int, interrupt, keep bool) {
+	s.addItem(text, lvl, interrupt, keep, nil)
+}
+
+// addCast (992): a line that may be played as a character's clip (nil:
+// spoken); its text goes into the history
+func (s *speaker) addCast(text string, lvl int, interrupt bool, clip *castClip) {
+	s.addItem(text, lvl, interrupt, true, clip)
+}
+
+func (s *speaker) addItem(text string, lvl int, interrupt, keep bool, clip *castClip) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
@@ -131,7 +182,17 @@ func (s *speaker) addLine(text string, lvl int, interrupt, keep bool) {
 	if keep {
 		hn = s.remember(text, lvl)
 	}
-	l := qline{text, lvl, s.now(), hn}
+	l := qline{text: text, lvl: lvl, at: s.now(), hn: hn, clip: clip, press: interrupt && lvl == 1}
+	if s.narrFirst() { // 997: the narrator speaks first: the mod's line is held
+		s.hold(l)
+		s.next()
+		return
+	}
+	if s.held != nil { // 997: she has just finished: the newer line goes instead
+		s.note("held line dropped, a newer one: " + s.held.text)
+		s.held = nil
+		s.heldName = ""
+	}
 	busy := s.busy()
 	if !interrupt {
 		s.put(l)
@@ -175,9 +236,11 @@ func (s *speaker) addLine(text string, lvl int, interrupt, keep bool) {
 			s.dropFirst(2)
 		}
 		if busy {
-			s.stop()
+			s.stopBy("a key line: "+text, true) // 994: noted; a lesson line is said again
+		} else if s.curLvl != 0 && s.lesAbout() {
+			s.ended() // 995: only with a lesson line about; otherwise as 993 (endAt and endGuess untouched)
 		}
-		s.curLvl = 0
+		s.curLvl, s.curClip, s.curLes = 0, nil, false
 		s.put(l)
 	}
 	s.next()
@@ -200,6 +263,25 @@ func (s *speaker) clearWaiting() {
 		}
 	}
 	s.queue = keep
+	if s.held != nil { // 997: a held line is waiting too
+		s.note("cleared: " + s.held.text)
+		s.forget(s.held.hn)
+		s.held = nil
+		s.heldName = ""
+	}
+}
+
+// cutClip: a recorded clip playing (narrator or character) is cut as [WASpeech]
+// would cut it; the spoken voice is left alone ([WASpeechC], ruling 44)
+func (s *speaker) cutClip() {
+	if s.curLes && s.busy() { // 997: the mod's voice never cuts her
+		s.note("not cut by a clear, the narrator speaks first: " + s.curText)
+		return
+	}
+	if s.curClip != nil {
+		s.note("clip cut by a clear: " + s.curText)
+		s.stopBy("a clear", true)
+	}
 }
 
 // dropFirst drops the oldest waiting line of this level
@@ -215,8 +297,15 @@ func (s *speaker) dropFirst(lvl int) {
 
 // next starts the next waiting line once the voice is free
 func (s *speaker) next() {
+	s.nextLine()
+	if s.cast != nil { // 992: the game's dip held until the queue is quiet
+		s.cast.tick(s.now(), s.curLvl == 0 && len(s.queue) == 0 && len(s.les) == 0)
+	}
+}
+
+func (s *speaker) nextLine() {
 	who := s.v.which()
-	if s.curLvl != 0 && who != s.curWho {
+	if s.curLvl != 0 && s.curClip == nil && who != s.curWho {
 		// the voice changed mid-line (review): the old one stops
 		s.v.stopOld(s.curWho)
 		s.curLvl = 0
@@ -225,7 +314,7 @@ func (s *speaker) next() {
 	// then says how long they really waited)
 	keep := s.queue[:0]
 	for _, q := range s.queue {
-		age := s.now().Sub(q.at)
+		age := s.ageOf(q)
 		if (q.lvl == 3 && age > 2*time.Second) || (q.lvl == 2 && age > 8*time.Second) {
 			s.note(fmt.Sprintf("dropped, waited %.1f s: %s", age.Seconds(), q.text))
 			continue
@@ -233,17 +322,49 @@ func (s *speaker) next() {
 		keep = append(keep, q)
 	}
 	s.queue = keep
+	if !s.lesWaitTill.IsZero() { // 997d: a lesson line waits for a press's line
+		if s.busy() && s.curPress && !s.curLes && len(s.les) > 0 {
+			if s.now().Before(s.lesWaitTill) {
+				return
+			}
+			s.noteFile(fmt.Sprintf("lesson line waited %.1f s for a press's line, cut: %s", s.now().Sub(s.curAt).Seconds(), s.curText))
+			s.stopBy("a lesson line", false)
+		} else if len(s.les) > 0 {
+			s.noteFile(fmt.Sprintf("lesson line waited %.1f s for a press's line, said whole: %s", s.now().Sub(s.curAt).Seconds(), s.curText))
+		}
+		s.lesWaitTill = time.Time{}
+		s.lesWaited = len(s.les) > 0
+	}
 	if s.busy() {
 		return
 	}
+	if s.curLvl != 0 {
+		s.ended() // 992
+	}
 	s.curLvl = 0
-	for len(s.queue) > 0 {
-		l := s.queue[0]
-		s.queue = s.queue[1:]
-		age := s.now().Sub(l.at)
+	if s.lesNext(who) { // 994: a lesson line's turn (997: at once)
+		return
+	}
+	s.unhold() // 997: she has finished: the newest held line
+	for {
+		i := s.firstFree() // 994: with a lesson line waiting, only what may go first
+		if i < 0 {
+			return
+		}
+		l := s.queue[i]
+		s.queue = append(s.queue[:i:i], s.queue[i+1:]...)
+		age := s.ageOf(l)
 		if (l.lvl == 3 && age > 2*time.Second) || (l.lvl == 2 && age > 8*time.Second) {
 			s.note(fmt.Sprintf("dropped, waited %.1f s: %s", age.Seconds(), l.text))
 			continue
+		}
+		if s.castWait(&l) { // 992
+			s.queue = append(s.queue[:i:i], append([]qline{l}, s.queue[i:]...)...)
+			return
+		}
+		if l.clip != nil && s.startClip(l, who) { // 992
+			s.curPress = l.press
+			return
 		}
 		if age > 300*time.Millisecond {
 			s.note(fmt.Sprintf("said after waiting %.1f s: %s", age.Seconds(), l.text))
@@ -260,8 +381,90 @@ func (s *speaker) next() {
 		s.curEnd = s.curAt.Add(sayTime(said))
 		s.curText = l.text
 		s.curWho = who
+		s.curPress = l.press
 		return
 	}
+}
+
+// ---------------------------------------------------------------- 992: clips
+
+// ended: the line or clip being said has come to its end
+func (s *speaker) ended() {
+	s.lesEnded() // 994
+	s.endAt, s.endClip, s.endReader = s.now(), s.curClip != nil, false
+	s.endNarr = s.curClip.narr() // 993
+	if s.curClip == nil && s.curWho != "Windows voice" {
+		s.endAt, s.endReader = s.curEnd, true // only guessed (sayTime)
+		s.endGuess = s.curEnd.Sub(s.curAt)
+	}
+	s.curClip = nil
+	s.freeAt, s.curLes, s.curInstr, s.curPress = s.endAt, false, false, false // 994
+}
+
+// castWait: the next item can't start yet. A clip after an NVDA or JAWS
+// line waits the guess plus 0.4 s (the guess may be short), and waits for an
+// audio description clip; anything after a clip waits 0.25 s, so the change
+// of voice is clean. 993: not after the narrator's: its clip ends in 0.15 s
+// of quiet of its own, and the mod's voice leaves no gap either.
+func (s *speaker) castWait(l *qline) bool {
+	now := s.now()
+	if s.endClip && !s.endNarr && now.Before(s.endAt.Add(castGap)) {
+		return true
+	}
+	if l.clip == nil || s.cast == nil {
+		return false
+	}
+	if s.endReader && now.Before(s.endAt.Add(castReaderWait)) {
+		return true
+	}
+	if !s.cast.adBusy() {
+		s.adWaitAt = time.Time{}
+		return false
+	}
+	if s.adWaitAt.IsZero() {
+		s.adWaitAt = now
+	}
+	if now.Sub(s.adWaitAt) < castADWaitMax {
+		return true
+	}
+	// the AD clip goes on: the line in the player's voice instead
+	s.note("clip " + l.clip.vid + " waited 1.5 s for audio description, spoken instead")
+	l.clip, s.adWaitAt = nil, time.Time{}
+	return false
+}
+
+// ageOf: how long a line has waited, not counting a clip playing or the
+// time before it ended (a warning behind a story clip isn't lost to it)
+func (s *speaker) ageOf(q qline) time.Duration {
+	if s.curClip != nil {
+		return 0
+	}
+	from := q.at
+	if s.endClip && s.endAt.After(from) {
+		from = s.endAt
+	}
+	return s.now().Sub(from)
+}
+
+// startClip: the clip plays in the line's place; false (noted) when it
+// can't, and the line is spoken instead
+func (s *speaker) startClip(l qline, who string) bool {
+	if age := s.now().Sub(l.at); age > 300*time.Millisecond {
+		s.note(fmt.Sprintf("clip played after waiting %.1f s: %s", age.Seconds(), l.clip.vid))
+	}
+	if s.endReader && s.now().Before(s.endAt.Add(s.endGuess)) {
+		// NVDA or JAWS may still be on the last line (only guessed): it
+		// stops, as for a line that cuts in
+		s.v.stop()
+	}
+	if err := s.cast.play(l.clip); err != nil {
+		s.note("clip " + l.clip.vid + " couldn't play, spoken instead: " + err.Error())
+		return false
+	}
+	s.noteFile(fmt.Sprintf("clip L%d: %s: %s", l.lvl, l.clip.vid, l.text))
+	s.curLvl, s.curAt, s.curText, s.curWho, s.curClip = l.lvl, s.now(), l.text, who, l.clip
+	s.curEnd = s.curAt.Add(l.clip.dur())
+	return true
 }
 
 // ---------------------------------------------------------------- history

@@ -25,6 +25,7 @@ type adRunner struct {
 	says   chan string   // spoken by the main loop
 	exited chan struct{} // closed when the thread has ended
 	dead   atomic.Bool   // stopped by a second fault: lines are dropped
+	clipOn atomic.Bool   // 992: an AD clip is playing (a character's clip waits)
 	quit   sync.Once
 }
 
@@ -113,19 +114,35 @@ func (r *adRunner) serve(e *adEngine) (fault any) {
 		case <-t.C:
 			e.tick(time.Now())
 		}
+		r.clipOn.Store(e.clip != "" && !e.paused) // 992
 	}
 }
 
 // send: a line from the log; never waits
-func (r *adRunner) send(kind, arg string) {
+func (r *adRunner) send(kind, arg string) { r.trySend(kind, arg) }
+
+// trySend: as send; false when it was dropped (992: the cast tries again).
+// A dead engine counts as sent: there is nothing to dip.
+func (r *adRunner) trySend(kind, arg string) bool {
 	if r.dead.Load() {
-		return
+		return true
 	}
 	select {
 	case r.cmds <- adMsg{kind: kind, arg: arg}:
+		return true
 	default:
 		r.note("ad: too many lines at once, one dropped: " + kind + " " + arg)
+		return false
 	}
+}
+
+// 992: the character voices' dip (cast.go) and whether an AD clip plays.
+// The dip goes through the AD's own engine, so one owner sets the game's
+// level and the AD always wins (ad.go, castDown).
+func (r *adRunner) castDown() bool { return r.trySend("castdown", "") }
+func (r *adRunner) castUp() bool   { return r.trySend("castup", "") }
+func (r *adRunner) adBusy() bool {
+	return r != nil && !r.dead.Load() && r.clipOn.Load()
 }
 
 // close: the clip off and the game's level back, waiting up to wait; at once

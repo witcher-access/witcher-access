@@ -96,6 +96,22 @@ func (w *waveOut) play(c *wavClip) error {
 	return nil
 }
 
+// waveOutWarm (993): the sound device opened and closed once as the helper
+// starts. The first waveOutOpen of a run took about 55 ms on Agon's PC (winmm
+// loaded, the device made ready), later ones 9 to 19 ms; so the first clip
+// of a run no longer waits for it.
+func waveOutWarm() error {
+	f := waveFormatEx{formatTag: 1, channels: 1, samplesPerSec: adOggRate,
+		avgBytesPerSec: adOggRate * 2, blockAlign: 2, bitsPerSample: 16}
+	var h uintptr
+	r, _, _ := procWaveOutOpen.Call(uintptr(unsafe.Pointer(&h)), waveMapper, uintptr(unsafe.Pointer(&f)), 0, 0, 0)
+	if err := mmErr("waveOutOpen", r); err != nil {
+		return err
+	}
+	procWaveOutClose.Call(h)
+	return nil
+}
+
 // write: buf (part of the clip from start) to the device
 func (w *waveOut) write(buf []byte, start int) error {
 	w.buf, w.start = buf, start

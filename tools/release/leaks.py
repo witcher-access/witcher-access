@@ -52,6 +52,10 @@ ALLOWED = [
     (r"witcheraccess_islestone\.ws$", CREDIT),
     (r"^(credits|licence|Read me)\.txt$", "Agon Klinaku"),
     (r"^credits\.txt$", "Claude"),
+    # 1.1: the island's words tables (wa_isle_words.csv, wa_isle_narrator_clips.csv,
+    # cooked into the add-on, 997) hold the gate's and the stone's two lines
+    # above; the bundle is packed, so only the name itself can be seen there
+    (r"(^|\\)dlc\\dlcwitcheraccess\\content\\blob0\.bundle$", "Agon Klinaku"),
 ]
 
 FILE_NAMES = re.compile(r"(^|\\)(general\.ini|input\.settings|user\.settings|dx12user\.settings|mods\.settings|"

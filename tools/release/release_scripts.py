@@ -35,7 +35,11 @@ DROP_FILES = ["witcheraccess_menudiag.ws", "witcheraccess_rumbletest.ws",
               # 589: HQ's climb probe (665, log only). The climb tone and the gap
               # cue use its look and its gap check, so only its unused parts go,
               # and its channel WAClimb is in LOG_OUT
-              "witcheraccess_climbprobe.ws"]
+              "witcheraccess_climbprobe.ws",
+              # 1.1: two of Lantern Isle's test tools (997) that nothing else uses;
+              # isleprobe9, islerun, isletest and isletestb stay (the lessons
+              # use some of what they declare), their console parts taken out
+              "witcheraccess_islebatch.ws", "witcheraccess_isletestclips.ws"]
 # the overnight tour: every one of these, and the island's part of it, must go
 NIGHT_FILES = re.compile(r"witcheraccess_(night\w*|isleprobe)\.ws$")
 # its one line in the functions that speak: "if ( WA_NightMuted( ... ) ) { return; }"
